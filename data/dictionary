@@ -1,0 +1,42 @@
+# MPAGR - słownik RADIUS (RFC + Huawei VSA, vendor-id 2011)
+
+ATTRIBUTE       User-Name                       1       string
+ATTRIBUTE       User-Password                   2       string
+ATTRIBUTE       NAS-IP-Address                  4       ipaddr
+ATTRIBUTE       NAS-Port                        5       integer
+ATTRIBUTE       Service-Type                    6       integer
+ATTRIBUTE       Framed-IP-Address               8       ipaddr
+ATTRIBUTE       Framed-IP-Netmask               9       ipaddr
+ATTRIBUTE       Framed-Routing                  10      integer
+ATTRIBUTE       Filter-Id                       11      string
+ATTRIBUTE       Framed-MTU                      12      integer
+ATTRIBUTE       Reply-Message                   18      string
+ATTRIBUTE       State                           24      octets
+ATTRIBUTE       Class                           25      octets
+ATTRIBUTE       Session-Timeout                 27      integer
+ATTRIBUTE       Called-Station-Id               30      string
+ATTRIBUTE       Calling-Station-Id              31      string
+ATTRIBUTE       NAS-Identifier                  32      string
+ATTRIBUTE       Proxy-State                     33      octets
+ATTRIBUTE       Acct-Status-Type                40      integer
+ATTRIBUTE       Acct-Delay-Time                 41      integer
+ATTRIBUTE       Acct-Input-Octets               42      integer
+ATTRIBUTE       Acct-Output-Octets              43      integer
+ATTRIBUTE       Acct-Session-Id                 44      string
+ATTRIBUTE       Acct-Authentic                  45      integer
+ATTRIBUTE       Acct-Session-Time               46      integer
+ATTRIBUTE       Acct-Terminate-Cause            49      integer
+ATTRIBUTE       Event-Timestamp                 55      date
+ATTRIBUTE       Framed-IPv6-Prefix              97      ipv6prefix
+ATTRIBUTE       Delegated-IPv6-Prefix           123     ipv6prefix
+ATTRIBUTE       Error-Cause                     101     integer
+
+VENDOR          Huawei                          2011    format=1,1
+
+ATTRIBUTE       Huawei-Input-Average-Rate       1       integer Huawei
+ATTRIBUTE       Huawei-Output-Average-Rate      2       integer Huawei
+ATTRIBUTE       Huawei-AVpair                   3       string  Huawei
+ATTRIBUTE       Huawei-Input-Burst-Size         4       integer Huawei
+ATTRIBUTE       Huawei-Output-Burst-Size        5       integer Huawei
+ATTRIBUTE       Huawei-Input-Peak-Rate          6       integer Huawei
+ATTRIBUTE       Huawei-Output-Peak-Rate         7       integer Huawei

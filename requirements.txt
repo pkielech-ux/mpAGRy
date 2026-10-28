@@ -1,0 +1,10 @@
+# requirements.txt
+paramiko>=3.4
+redis>=5.0
+pyrad>=2.4
+deepdiff>=7.0
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.6
+mysql-connector-python>=8.3
+psycopg2-binary>=2.9

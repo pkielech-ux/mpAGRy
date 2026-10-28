@@ -1,0 +1,128 @@
+{
+  "verbose": true,
+  "sleep_time": 90,
+  "compare_blocked_time": 25,
+  "dry_run": false,
+
+  "redis": {
+    "host": "127.0.0.1",
+    "port": 6379,
+    "db": 0,
+    "password": null,
+    "prefix": "mpagr",
+    "socket_timeout": 5,
+    "restart_cmd": "/etc/init.d/redis-server restart"
+  },
+
+  "log": {
+    "dir": "log",
+    "file": "mpagr.log",
+    "level": "INFO",
+    "console": true,
+    "colors": true,
+    "max_bytes": 10485760,
+    "backups": 5,
+    "keep_recent": 1000,
+    "target_width": 14
+  },
+
+  "api": {
+    "enable": true,
+    "host": "127.0.0.1",
+    "port": 8088,
+    "token": "${MPAGR_API_TOKEN:-zmien-mnie}"
+  },
+
+  "router": {
+    "AGR34": {
+      "host": "192.168.100.34",
+      "port": 55222,
+      "username": "pkielech",
+      "password": "DKWkupa12!@",
+      "key_file": null,
+      "timeout": 30,
+      "command_timeout": 300
+    }
+  },
+
+  "pppoe": {
+    "source": "router",
+    "watch_interval": null,
+    "min_uptime": 300,
+    "coa_min_uptime": 0,
+    "action_cooldown": 600,
+    "actions_via_queue": false,
+    "disconnect_missing": true,
+    "reconnect_on": ["pppoe_ip6", "pppoe_ip6_dp", "username"],
+    "sources": ["isas", "mms", "wwnet", "test", "deny"],
+    "missing_guard": {"enabled": true, "max_actions": 25, "max_ratio": 0.3},
+    "queues": {"max_per_loop": 100},
+    "accel": {
+      "enabled": false,
+      "host": "localhost",
+      "port": 2001,
+      "binary": "/usr/bin/accel-cmd"
+    }
+  },
+
+  "radius": {
+    "secret": "${MPAGR_RADIUS_SECRET:-QW99wpma}",
+    "dictionary": "data/dictionary",
+    "timeout": 30,
+    "retries": 2,
+    "coa_attributes": {
+      "down": "Huawei-Output-Average-Rate",
+      "up": "Huawei-Input-Average-Rate",
+      "unit": "Huawei-AVpair"
+    }
+  },
+
+  "mysql": {
+    "agry": {
+      "driver": "mysql",
+      "host": "172.31.8.110",
+      "port": 3306,
+      "user": "agry",
+      "password": "${MPAGR_AGR_DB_PASSWORD:-1n2Pa&pmrotRTHQ}",
+      "database": "agry",
+      "collation": "utf8mb4_unicode_ci",
+      "charset": "utf8mb4",
+      "connect_timeout": 10
+    },
+    "ipam": {
+      "driver": "mysql",
+      "host": "172.31.8.110",
+      "port": 3306,
+      "user": "ipam",
+      "password": "${MPAGR_IPAM_DB_PASSWORD:-1n2Pa&pmrotRTHQ}",
+      "database": "ipam_new",
+      "connect_timeout": 10
+    },
+    "radius": {
+      "driver": "mysql",
+      "host": "172.31.8.110",
+      "port": 3306,
+      "user": "radius",
+      "password": "${MPAGR_RADIUS_DB_PASSWORD:-1n2Pa&pmrotRTHQ}",
+      "database": "radius",
+      "connect_timeout": 10
+    },
+    "mms": {
+      "driver": "mysql",
+      "host": "192.168.100.216",
+      "port": 3306,
+      "user": "das_agry",
+      "password": "${MPAGR_MMS_DB_PASSWORD:-bTjcrNVEAJBymPVjjazzvE8Y}",
+      "database": "mms",
+      "collation": "utf8mb4_general_ci",
+      "connect_timeout": 10
+    }
+  },
+
+  "pgsql": {
+    "isas": {
+      "driver": "pgsql",
+      "dsn": "user=isas password=${MPAGR_ISAS_DB_PASSWORD:-QW99wpma} dbname=isas host=192.168.100.159 connect_timeout=10"
+    }
+  }
+}

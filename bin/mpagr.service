@@ -1,0 +1,21 @@
+# bin/mpagr.service  ->  /etc/systemd/system/mpagr.service
+[Unit]
+Description=MPAGR - MULTIPLAY AGR manager
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mpagr
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/mpagr.env
+ExecStart=/opt/mpagr/bin/mpagr.sh run
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+User=agr
+Group=agr
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,264 @@
+"""PPPoE: pppoe_watch() - spójność sesji na AGRach.
+
+ cl_actual  = sesje z routerów po SSH  (dawniej accel-cmd show sessions)
+ cl_isas    = oczekiwany stan z baz     (sqlq_pppoe_*)
+ diff       = DeepDiff -> COA / Disconnect / ignoruj
+"""
+from __future__ import annotations
+
+import socket
+import subprocess
+import threading
+import time
+from datetime import timedelta
+from ipaddress import IPv4Address, IPv6Network
+from time import strptime
+
+from .client import ClientPPPoE
+from .logger import Logger
+
+SOURCE_METHODS = {
+    "isas": "sqlq_pppoe_isas",
+    "mms": "sqlq_pppoe_mms",
+    "wwnet": "sqlq_pppoe_wwnet",
+    "test": "sqlq_pppoe_test",
+    "deny": "sqlq_pppoe_deny",
+}
+
+
+class PPP:
+    def __init__(self, config, logger=None, routers=None, db=None, cache=None,
+                 comparator=None, executor=None, state=None):
+        self.config = config or {}
+        self.logger = logger or Logger()
+        self.verbose = bool(self.config.get("verbose", False))
+        self.routers = routers
+        self.db = db
+        self.cache = cache
+        self.comparator = comparator
+        self.executor = executor
+        self.state = state
+
+        cfg = self.config.get("pppoe", {}) or {}
+        self.source = cfg.get("source", "router")
+        self.sources = list(cfg.get("sources", list(SOURCE_METHODS)))
+        self.min_uptime = int(cfg.get("min_uptime", 300))
+        self.accel = cfg.get("accel", {}) or {}
+        interval = cfg.get("watch_interval") or max(10, int(self.config.get("sleep_time", 90)) / 4)
+        self.watch_interval = int(interval)
+        self.last_poll = 0.0
+        self.last_error = None
+        self.last_summary = None
+        self._stop = threading.Event()
+
+    # ------------------------------------------------------------------ narzędzia
+    def initialize(self):
+        self.logger.display("1v", "PPPoE thread initialize", "PPPoE")
+
+    @staticmethod
+    def ip6_network(ip6net):
+        return str(IPv6Network(str(ip6net), strict=False))
+
+    @staticmethod
+    def date_string_to_seconds(data):
+        parts = str(data).split(".")
+        try:
+            days, hours = parts[0], parts[1]
+        except (IndexError, ValueError):
+            days, hours = 0, parts[0]
+        parsed = strptime(hours, "%H:%M:%S")
+        return int(timedelta(hours=parsed.tm_hour, minutes=parsed.tm_min,
+                             seconds=parsed.tm_sec).total_seconds()) + int(days) * 86400
+
+    @staticmethod
+    def is_open(ip, port, timeout=5):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            is_open = sock.connect_ex((ip, int(port))) == 0
+            if is_open:
+                sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            is_open = False
+        finally:
+            sock.close()
+        return is_open
+
+    # ------------------------------------------------------------------ cl_actual
+    def read_sessions(self):
+        """Zwraca (clients, failed_router_names)."""
+        if self.source == "accel" or self.accel.get("enabled"):
+            rows = self.read_sessions_accel()
+            if rows is None:
+                return {}, ["accel"]
+            return self.active_pppoe_sessions(rows), []
+        return self.routers.collect(ClientPPPoE, self.ip6_network)
+
+    # ---- legacy accel (zostawione, domyślnie wyłączone)
+    def read_sessions_accel(self):
+        host = self.accel.get("host", "localhost")
+        port = int(self.accel.get("port", 2001))
+        binary = self.accel.get("binary", "/usr/bin/accel-cmd")
+        if not self.is_open(host, port):
+            self.logger.display("i", "Accel PPPoE daemon nie działa", "PPPoE")
+            return None
+        cmd = (f"{binary} show sessions | sed 's/ //g' | "
+               "egrep \"^ppp*|^pppoe*|^ipoe*\" | grep active | tr '[:upper:]' '[:lower:]'")
+        output = subprocess.check_output(cmd, shell=True).decode("utf8")
+        return output.replace("\r", "").split("\n")
+
+    def active_pppoe_sessions(self, rows):
+        clients = {}
+        for line in rows or []:
+            try:
+                (ifname, username, calling_sid, ip, ip6, ip6_dp, rate_limit, state,
+                 rx_bytes, tx_bytes, rx_pkts, tx_pkts, uptime) = line.split("|")
+                tmp = ClientPPPoE()
+                tmp.iface = ifname
+                tmp.username = username
+                tmp.pppoe_ip = ip
+                tmp.src = "accel"
+                tmp.router = "accel"
+                tmp.pppoe_ip6 = self.ip6_network(ip6) if ip6 else None
+                tmp.pppoe_ip6_dp = self.ip6_network(ip6_dp) if (ip6 and ip6_dp) else None
+                tmp.mac = calling_sid
+                tmp.band = rate_limit
+                tmp.state = state
+                tmp.started = rate_limit != "64/64"
+                tmp.rx_bytes = int(rx_bytes or 0)
+                tmp.tx_bytes = int(tx_bytes or 0)
+                tmp.rx_pkts = int(rx_pkts or 0)
+                tmp.tx_pkts = int(tx_pkts or 0)
+                tmp.uptime = self.date_string_to_seconds(uptime)
+                clients[tmp.pppoe_ip] = tmp
+            except ValueError:
+                continue
+        return clients
+
+    # ------------------------------------------------------------------ cl_isas
+    def desired_sessions(self):
+        """Zwraca (clients, failed_sources)."""
+        cache = self.db.prepare_cache()
+        clients = {}
+        failed = []
+        counts = {}
+
+        for source in self.sources:
+            method_name = SOURCE_METHODS.get(source)
+            if method_name is None:
+                self.logger.display("e1", f"nieznane źródło: {source}", "PPPoE DB")
+                continue
+            try:
+                rows = getattr(self.db, method_name)()
+            except Exception as exc:
+                self.logger.display("err", f"{source}: {exc}", "PPPoE DB")
+                failed.append(source)
+                continue
+            if rows is None:
+                failed.append(source)
+                continue
+
+            part = self.db.complement_pppoe(rows, source=source, cache=cache) or {}
+            counts[source] = len(part)
+            for ip, client in part.items():
+                if ip in clients and clients[ip].username != client.username:
+                    self.logger.display("e1", f"konflikt {ip}: "
+                                              f"{clients[ip].username} -> {client.username} "
+                                              f"({source} wygrywa)", "PPPoE DB")
+                clients[ip] = client
+
+        if self.verbose:
+            self.logger.display("2v", f"źródła: {counts}", "PPPoE DB")
+        return clients, failed
+
+    # ------------------------------------------------------------------ pętla
+    def poll_once(self):
+        started = time.time()
+        if self.db is None or self.comparator is None:
+            return {"status": "error", "error": "PPP nie jest skonfigurowany"}
+
+        actual, failed_routers = self.read_sessions()
+        if not actual and failed_routers:
+            self.last_error = f"brak sesji, routery: {failed_routers}"
+            self.logger.display("err", self.last_error, "PPPoE Watch")
+            return {"status": "error", "error": self.last_error}
+
+        desired, failed_sources = self.desired_sessions()
+
+        if self.cache is not None:
+            self.cache.put_many(actual, meta={
+                "routers": {r["name"]: r["alive"] for r in (self.routers.status() if self.routers else [])},
+                "failed_routers": failed_routers,
+                "failed_sources": failed_sources,
+                "actual": len(actual),
+                "expected": len(desired),
+                "duration_ms": int((time.time() - started) * 1000),
+            })
+
+        allow_missing = not failed_routers and not failed_sources
+        if not allow_missing:
+            self.logger.display("e1", f"niepełne dane (routers={failed_routers}, "
+                                      f"db={failed_sources}) - bez disconnectów sierot",
+                                "PPPoE Watch")
+
+        diff = self.comparator.compare(actual, desired, allow_missing=allow_missing)
+
+        if self.executor is not None:
+            results = self.executor.execute_all(diff.actions)
+        else:
+            results = []
+
+        if self.state is not None:
+            self.state.set_json("last_diff", diff.to_dict(), ttl=86400)
+            self.state.set("last_poll", time.time())
+
+        self.last_poll = time.time()
+        self.last_error = None
+        self.last_summary = diff.summary()
+        self.logger.display("p2", f"actual={len(actual)} expected={len(desired)} | {diff.summary()}",
+                            "PPPoE Watch")
+        if self.verbose:
+            for action in diff.actions:
+                self.logger.display("1v", f"{action!r} -> "
+                                          f"{results[diff.actions.index(action)].get('status')}",
+                                    "PPPoE Watch")
+            for item in diff.ignored:
+                self.logger.display("2v", f"ignored {item['ip']}: {item.get('reason')}", "PPPoE Watch")
+            for item in diff.missing:
+                self.logger.display("2v", f"offline {item['ip']} ({item['username']})", "PPPoE Watch")
+        for result in results:
+            if result.get("status") == "error":
+                self.logger.display("e2", f"{result.get('kind')} {result.get('username')}: "
+                                          f"{result.get('error')}", "PPPoE Watch")
+
+        return {"status": "ok", "summary": diff.summary(),
+                "actions": results, "actual": len(actual), "expected": len(desired),
+                "failed_routers": failed_routers, "failed_sources": failed_sources,
+                "duration_ms": int((time.time() - started) * 1000)}
+
+    def pppoe_watch(self):
+        """Wątek: PPPoE_WATCH."""
+        self.initialize()
+        self.logger.display("1v", "PPPoE WATCH started", "PPPoE Watch")
+        self.logger.display("iv", f"sleep on {self.watch_interval} s", "PPPoE Watch")
+        time.sleep(min(self.watch_interval, 5))
+
+        while not self._stop.is_set():
+            from .mem import Mem
+
+            load = __import__("os").getloadavg()
+            if Mem.blocked():
+                self.logger.display("e1", "system LOCKED (mem.blocked) - pomijam cykl", "PPPoE Watch")
+            elif load[1] > 10.0:
+                self.logger.display("iv", f"TOO HIGH LOAD: {load[1]}", "PPPoE Watch")
+            else:
+                try:
+                    self.poll_once()
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    self.logger.log("exception", f"poll_once: {exc}", "PPPoE Watch")
+
+            self._stop.wait(self.watch_interval)
+
+    def stop(self):
+        self._stop.set()
