@@ -182,37 +182,29 @@ class DB:
     IDENT_IP = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
     IDENT_UNIQUE = re.compile(r"^[0-9a-fA-F]{16,32}$")
 
-    def pppoe_history(self, ident, days=None, limit=25, active_only=False,
-                      username=None, ip=None, session_id=None, unique_id=None):
-        """Historia radacct: po login / acctuniqueid / acctsessionid / IPv4.
+    def pppoe_history(self, ident=None, days=None, limit=25, active_only=False,
+                      username=None, ip=None, session_id=None, unique_id=None, **kwargs):
+        """radacct: po login / acctuniqueid / acctsessionid / IPv4.
 
-        ZAWSZE z filtrem acctstarttime >= (tabela partycjonowana po acctstarttime).
+        Tabela jest partycjonowana po acctstarttime — filtr daty jest OBOWIĄZKOWY.
+        **kwargs: kompatybilność ze starszymi wywołaniami.
         """
         cfg = self.config.get("radius", {}) or {}
-        days = int(days or cfg.get("history_days", 30))
-        limit = max(1, int(limit))
+        days = int(days or kwargs.get("days") or cfg.get("history_days", 30))
+        limit = max(1, int(limit or kwargs.get("limit") or 25))
         since = datetime.now() - timedelta(days=days)
 
         ident = str(ident).strip() if ident is not None else None
-        if username:
-            where, value = "username = %s", str(username).lower()
-        elif unique_id:
-            where, value = "acctuniqueid = %s", str(unique_id)
-        elif session_id:
-            where, value = "acctsessionid = %s", str(session_id)
-        elif ip:
-            where, value = "framedipaddress = %s", str(ip)
+        if username or (ident and "@" in ident and not self.IDENT_IP.match(ident)):
+            where, value = "username = %s", str(username or ident).lower()
+        elif unique_id or (ident and self.IDENT_UNIQUE.match(ident)):
+            where, value = "acctuniqueid = %s", str(unique_id or ident)
+        elif session_id or (ident and ident.upper().startswith("AGR")):
+            where, value = "acctsessionid = %s", str(session_id or ident)
+        elif ip or (ident and self.IDENT_IP.match(ident)):
+            where, value = "framedipaddress = %s", str(ip or ident)
         elif ident:
-            if self.IDENT_IP.match(ident):
-                where, value = "framedipaddress = %s", ident
-            elif self.IDENT_UNIQUE.match(ident):
-                where, value = "acctuniqueid = %s", ident
-            elif "@" in ident:
-                where, value = "username = %s", ident.lower()
-            elif "-" in ident and ident.upper().startswith("AGR"):
-                where, value = "acctsessionid = %s", ident
-            else:
-                where, value = "username = %s", ident.lower()
+            where, value = "username = %s", ident.lower()
         else:
             return []
 
@@ -258,18 +250,6 @@ class DB:
                 "active": stop is None,
             })
         return out
-
-    def keepalive(self):
-        """Ping otwartych połączeń — wołane w pętli głównej."""
-        result = {}
-        for name, conn in list(self._conns.items()):
-            if conn._conn is None:
-                continue
-            try:
-                result[name] = conn.ping(reconnect=True)
-            except Exception:
-                result[name] = False
-        return result
 
     # ------------------------------------------------------------------ połączenia
     def conn(self, name: str) -> DBConn:
@@ -529,36 +509,6 @@ class DB:
             self.logger.display("e1", f"firewall: {exc}", "DB")
             return []
         return rows
-
-    # ------------------------------------------------------------------ historia RADIUS
-    def pppoe_history(self, username=None, ip=None, limit=25):
-        if username:
-            where, params = "username = %s", [str(username).lower()]
-        elif ip:
-            where, params = "framedipaddress = %s", [str(ip)]
-        else:
-            return []
-        sql = ("SELECT acctsessionid, username, nasipaddress, framedipaddress, callingstationid, "
-               "acctstarttime, acctstoptime, acctterminatecause, acctsessiontime "
-               f"FROM radacct WHERE {where} ORDER BY acctstarttime DESC LIMIT %s")
-        params.append(int(limit))
-        try:
-            rows = self.conn("radius").query_dict(sql, tuple(params)) or []
-        except Exception as exc:
-            self.logger.display("e1", f"radacct: {exc}", "DB")
-            return []
-        return [{
-            "session_id": row.get("acctsessionid"),
-            "username": row.get("username"),
-            "nas": row.get("nasipaddress"),
-            "ip": row.get("framedipaddress"),
-            "mac": row.get("callingstationid"),
-            "start": str(row.get("acctstarttime")) if row.get("acctstarttime") else None,
-            "stop": str(row.get("acctstoptime")) if row.get("acctstoptime") else None,
-            "cause": row.get("acctterminatecause"),
-            "duration": human_duration(row.get("acctsessiontime")),
-            "active": row.get("acctstoptime") is None,
-        } for row in rows]
 
     # ------------------------------------------------------------------ dane abonenta
     def client_id_by_username(self, username):

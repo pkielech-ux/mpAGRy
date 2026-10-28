@@ -98,6 +98,19 @@ def create_app(app_ctx) -> FastAPI:
             raise HTTPException(status_code=404, detail="brak wyniku porównania")
         return data
 
+    @api.get("/actions/{action_id}", dependencies=[Depends(auth)])
+    def action_detail(action_id: str):
+        found = app_ctx.action_log.get(action_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"nie znaleziono akcji {action_id}")
+        found["time"] = __import__("time").strftime("%Y-%m-%d %H:%M:%S",
+                                                    __import__("time").localtime(found.get("ts") or 0))
+        return found
+
+    @api.get("/config/routers", dependencies=[Depends(auth)])
+    def config_routers():
+        return {"routers": diag.routers()}
+
     @api.get("/actions", dependencies=[Depends(auth)])
     def actions(limit: int = 50):
         return {"count": limit, "actions": app_ctx.action_log.last(limit)}

@@ -38,14 +38,14 @@
     }
   },
 
-  "shell": { "history": "~/.mpagr_history", "vi_mode": false, "width": 140 },
+  "shell": { "history": "~/.mpagr_history", "vi_mode": false, "clear": true, "width": 0 },
 
   "router": {
     "AGR34": {
       "host": "192.168.100.34",
       "port": 55222,
-      "username": "login",
-      "password": "siusiak1!",
+      "username": "pkielech",
+      "password": "DKWkupa12!@",
       "key_file": null,
       "timeout": 30,
       "command_timeout": 300,
@@ -79,8 +79,9 @@
 
      "history": { "enabled": true, "days": 7, "max_samples": 5000, "heartbeat": 300 },
     "diagnostics": {
-      "nat444_days": 7, "timeline_days": 7, "history_limit": 25,
-      "max_targets": 25, "offline_log": "debug"
+      "nat444_days": 7, "timeline_days": 7, "timeline_fallback_days": 30,
+      "history_limit": 25, "max_targets": 25, "action_limit": 100,
+      "offline_log": "debug"
     },
 
     "accel": {
@@ -93,13 +94,14 @@
   "radius": {
     "secret": "${MPAGR_RADIUS_SECRET:-QW99wpma}",
     "dictionary": "data/dictionary",
-    "timeout": 30,
-    "retries": 2,
+    "timeout": 10,
+    "retries": 1,
     "history_days": 30,
     "active_session_days": 30,
     "session_cache_ttl": 120,
     "allow_without_session_id": true,
     "nas_fallback": true,
+    "coaport": 3799,
     "coa_attributes": {
       "down": "Huawei-Output-Average-Rate",
       "up": "Huawei-Input-Average-Rate",

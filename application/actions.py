@@ -57,7 +57,10 @@ class ActionExecutor:
             result = {"status": "error", "error": str(exc)}
 
         record.update(result)
+        record.update(result)
         record["reason"] = action.reason
+        record["method"] = "radius"
+        record["router"] = action.router
         record["duration_ms"] = int((time.time() - started) * 1000)
         self._store(record)
         return record

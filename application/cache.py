@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from uuid import uuid4
 
 
 class _Base:
@@ -137,25 +138,32 @@ class SessionCache(_Base):
 
 
 class ActionLog(_Base):
-    """Ostatnie akcje (COA/Disconnect) - do API i podglądu."""
+    """Ostatnie akcje (COA/Disconnect) — lista + szczegóły po id."""
 
     def add(self, record: dict, limit: int = 500):
         record = dict(record)
         record.setdefault("ts", time.time())
-        name = self.key("actions")
-        self.r.lpush(name, json.dumps(record, default=str))
-        self.r.ltrim(name, 0, limit - 1)
+        record.setdefault("id", f"act{int(record['ts'])}-{uuid4().hex[:6]}")
+        self.r.lpush(self.key("actions"), json.dumps(record, default=str))
+        self.r.ltrim(self.key("actions"), 0, limit - 1)
         return record
 
     def last(self, limit: int = 50):
         items = self.r.lrange(self.key("actions"), 0, int(limit) - 1) or []
-        result = []
+        out = []
         for item in items:
             try:
-                result.append(json.loads(item))
+                out.append(json.loads(item))
             except (TypeError, json.JSONDecodeError):
                 continue
-        return result
+        return out
+
+    def get(self, action_id):
+        for item in self.last(500):
+            if str(item.get("id")) == str(action_id):
+                return item
+        return None
+
 
 class HistoryStore(_Base):
     """Próbki sesji w Redisie: adresacja, prędkość, aktywność (dla timeline)."""

@@ -25,7 +25,7 @@ from application.mem import Mem
 def cmd_shell(args):
     from application.shell import Shell
     app = MPAGR(args.config)
-    return Shell(app).run()
+    return Shell(app, plain=getattr(args, "plain", False)).run()
 
 
 def cmd_web(args):
@@ -144,7 +144,9 @@ def main(argv=None):
     dis.add_argument("login")
     dis.set_defaults(func=cmd_dis)
 
-    sub.add_parser("shell", help="konsola shell (prompt_toolkit)").set_defaults(func=cmd_shell)
+    shell = sub.add_parser("shell", help="konsola shell")
+    shell.add_argument("--plain", action="store_true", help="bez prompt_toolkit")
+    shell.set_defaults(func=cmd_shell)
     sub.add_parser("web", help="konsola web (/ui, HTTPS)").set_defaults(func=cmd_web)
 
     sub.add_parser("version", help="wersja").set_defaults(
