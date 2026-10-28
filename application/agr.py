@@ -21,6 +21,8 @@ from .pppoe import PPP
 from .radius import RadiusControl
 from .redis_server import RedisGuard
 from .router import RouterPool
+from .cache import ActionLog, HistoryStore, SessionCache, StateStore
+
 
 VERSION = "2.0.0"
 
@@ -47,11 +49,20 @@ class MPAGR:
         self.db = DB(self.cfg, self.logger)
         self.routers = RouterPool(self.cfg, self.logger)
         self.comparator = Comparator(self.cfg, self.logger)
-        self.radius = RadiusControl(self.cfg, self.logger, self.db)
+
+        hist_cfg = ((self.cfg.get("pppoe") or {}).get("history") or {})
+        self.history = HistoryStore(self.r, prefix=prefix,
+                                    ttl_days=int(hist_cfg.get("days", 7)),
+                                    max_samples=int(hist_cfg.get("max_samples", 5000)),
+                                    heartbeat=int(hist_cfg.get("heartbeat", 300)),
+                                    enabled=bool(hist_cfg.get("enabled", True)))
+
+        self.radius = RadiusControl(self.cfg, self.logger, self.db, state=self.state,
+                                    nas_resolver=self._nas_for_router)
         self.executor = ActionExecutor(self.cfg, self.logger, self.radius,
                                        self.state, self.action_log)
         self.ppp = PPP(self.cfg, self.logger, self.routers, self.db, self.cache,
-                       self.comparator, self.executor, self.state)
+                       self.comparator, self.executor, self.state, history=self.history)
 
         self.jobs = JobManager(self.r, self.logger, prefix=prefix)
         self.jobs.register("coa", self._job_coa)
@@ -67,6 +78,10 @@ class MPAGR:
         self._threads = {}
         self._lock_fh = None
         self._api_server = None
+
+    def _nas_for_router(self, router_name):
+        router = self.routers.get(router_name)
+        return router.host if router else None
 
     # ------------------------------------------------------------------ lock
     def acquire_lock(self, name="mpagr") -> bool:
@@ -229,6 +244,10 @@ class MPAGR:
             while True:
                 self.check_redis_server()
                 Mem.refresh()
+                try:
+                    self.db.keepalive()
+                except Exception:
+                    pass
                 self.state.set(f"{self.cfg.get('redis', {}).get('prefix', 'mpagr')}:pid",
                                os.getpid(), ttl=sleep_time * 4)
 

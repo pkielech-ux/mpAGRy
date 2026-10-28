@@ -38,22 +38,22 @@
     }
   },
 
-  "shell": {
-    "history": "~/.mpagr_history",
-    "vi_mode": true,
-    "width": 100
-  },
+  "shell": { "history": "~/.mpagr_history", "vi_mode": false, "width": 140 },
 
   "router": {
     "AGR34": {
       "host": "192.168.100.34",
       "port": 55222,
-      "username": "pkielech",
-      "password": "22222",
+      "username": "login",
+      "password": "siusiak1!",
       "key_file": null,
       "timeout": 30,
       "command_timeout": 300,
-      "terminate_command": "cut access-user username {username}"
+      "terminate": {
+        "enter": ["system-view", "aaa"],
+        "command": "cut access-user username {username} all",
+        "leave": ["return"]
+      }
     }
   },
 
@@ -77,11 +77,10 @@
     "missing_guard": {"enabled": true, "max_actions": 25, "max_ratio": 0.3},
     "queues": {"max_per_loop": 100},
 
+     "history": { "enabled": true, "days": 7, "max_samples": 5000, "heartbeat": 300 },
     "diagnostics": {
-      "nat444_days": 7,
-      "history_limit": 25,
-      "max_targets": 25,
-      "offline_log": "debug"
+      "nat444_days": 7, "timeline_days": 7, "history_limit": 25,
+      "max_targets": 25, "offline_log": "debug"
     },
 
     "accel": {
@@ -91,12 +90,16 @@
       "binary": "/usr/bin/accel-cmd"
     }
   },
-
   "radius": {
     "secret": "${MPAGR_RADIUS_SECRET:-QW99wpma}",
     "dictionary": "data/dictionary",
     "timeout": 30,
     "retries": 2,
+    "history_days": 30,
+    "active_session_days": 30,
+    "session_cache_ttl": 120,
+    "allow_without_session_id": true,
+    "nas_fallback": true,
     "coa_attributes": {
       "down": "Huawei-Output-Average-Rate",
       "up": "Huawei-Input-Average-Rate",

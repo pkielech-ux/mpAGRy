@@ -156,3 +156,74 @@ class ActionLog(_Base):
             except (TypeError, json.JSONDecodeError):
                 continue
         return result
+
+class HistoryStore(_Base):
+    """Próbki sesji w Redisie: adresacja, prędkość, aktywność (dla timeline)."""
+
+    def __init__(self, client, prefix="mpagr", ttl_days=7, max_samples=5000,
+                 heartbeat=300, enabled=True):
+        super().__init__(client, prefix)
+        self.ttl_days = int(ttl_days)
+        self.max_samples = int(max_samples)
+        self.heartbeat = int(heartbeat)
+        self.enabled = bool(enabled)
+
+    def _key(self, login):
+        return self.key("hist", str(login).lower())
+
+    @staticmethod
+    def _fingerprint(client):
+        return json.dumps([client.pppoe_ip, client.pppoe_ip6, client.pppoe_ip6_dp,
+                           client.band, client.state, client.router, client.started],
+                          default=str, sort_keys=True)
+
+    def sample(self, clients, force=False) -> int:
+        if not self.enabled or not clients:
+            return 0
+        now = time.time()
+        try:
+            last = self.r.hgetall(self.key("histlast")) or {}
+        except Exception:
+            last = {}
+        pipe = self.r.pipeline()
+        written = 0
+        updates = {}
+        for ip, client in clients.items():
+            login = (client.username or ip).lower()
+            fingerprint = self._fingerprint(client)
+            try:
+                previous = json.loads(last.get(login) or "{}")
+            except (TypeError, json.JSONDecodeError):
+                previous = {}
+            changed = previous.get("fp") != fingerprint
+            stale = (now - float(previous.get("ts") or 0)) >= self.heartbeat
+            if not (force or changed or stale):
+                continue
+            payload = json.dumps({
+                "ts": round(now, 1), "ip": client.pppoe_ip, "ip6": client.pppoe_ip6,
+                "ip6dp": client.pppoe_ip6_dp, "band": client.band, "state": client.state,
+                "router": client.router, "uptime": client.uptime,
+                "started": client.started,
+            }, default=str)
+            key = self._key(login)
+            pipe.zadd(key, {payload: now})
+            pipe.zremrangebyscore(key, 0, now - self.ttl_days * 86400)
+            pipe.zremrangebyrank(key, 0, -(self.max_samples + 1))
+            updates[login] = json.dumps({"ts": now, "fp": fingerprint})
+            written += 1
+        if written:
+            pipe.hset(self.key("histlast"), mapping=updates)
+            pipe.execute()
+        return written
+
+    def series(self, login, since=None, limit=None) -> list:
+        limit = int(limit or self.max_samples)
+        raw = self.r.zrangebyscore(self._key(login), since or 0, "+inf",
+                                   start=0, num=limit) or []
+        out = []
+        for item in raw:
+            try:
+                out.append(json.loads(item))
+            except (TypeError, json.JSONDecodeError):
+                continue
+        return out

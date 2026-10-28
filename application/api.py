@@ -185,6 +185,10 @@ def create_app(app_ctx) -> FastAPI:
         return {"lines": logger.recent(limit)}
 
     # ------------------------------------------------------------------ web console
+    @api.get("/diag/timeline/{ident}", dependencies=[Depends(auth)])
+    def diag_timeline(ident: str, days: Optional[int] = None):
+        return diag.timeline(ident, days=days)
+
     api.include_router(create_web_router(app_ctx))
     return api
 

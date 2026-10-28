@@ -120,6 +120,8 @@ class Router:
         self.last_ok = None
         self.terminate_command = None          # np. "cut access-user username {username}"
         self.raw_exclude = set()               # parametry pomijane w client.raw
+        self.terminate_config = None
+        self.raw_exclude = set()
 
     @classmethod
     def from_config(cls, name, cfg, logger=None, raw_exclude=()):
@@ -135,6 +137,8 @@ class Router:
             logger=logger,
         )
         router.terminate_command = cfg.get("terminate_command")
+        router.terminate_config = cfg.get("terminate") or (
+            {"command": cfg["terminate_command"]} if cfg.get("terminate_command") else None)
         router.raw_exclude = set(raw_exclude or ())
         return router
 
@@ -327,14 +331,50 @@ class Router:
         self.last_error = None
         return clients
 
-    def cut_access_user(self, username, command=None):
-        """Wymusza rozłączenie sesji po stronie Huaweia (cut access-user)."""
+
+    TERMINATE_DEFAULT = {
+        "enter": ["system-view", "aaa"],
+        "command": "cut access-user username {username} all",
+        "leave": ["return"],
+    }
+
+    def cut_access_user(self, username, terminate=None):
+        """Huawei: <HUA> → system-view → aaa → cut access-user username X all → return."""
         if not SAFE_USERNAME_RE.match(str(username)):
             raise ValueError(f"Niedozwolone znaki w nazwie użytkownika: {username!r}")
-        template = command or self.terminate_command or "cut access-user username {username}"
-        output = self.send_command(template.format(username=username))
-        return [line.strip() for line in output.strip().splitlines()[-4:] if line.strip()]
+        cfg = terminate or self.terminate_config or self.TERMINATE_DEFAULT
+        enter = cfg.get("enter") or self.TERMINATE_DEFAULT["enter"]
+        template = cfg.get("command") or self.TERMINATE_DEFAULT["command"]
+        leave = cfg.get("leave") or self.TERMINATE_DEFAULT["leave"]
+        command = template.format(username=username)
 
+        steps, raw = [], ""
+        try:
+            for step in enter:
+                self.send_command(step)
+                steps.append(step)
+            raw = self.send_command(command)
+            steps.append(command)
+        finally:
+            for step in leave:
+                try:
+                    self.send_command(step)
+                except Exception:
+                    pass
+
+        count = None
+        match = re.search(r"Totally,\s*(\d+)\s+user", raw or "", re.IGNORECASE)
+        if match:
+            count = int(match.group(1))
+        if count is None:
+            status = "ok" if "Info:" in (raw or "") else "error"
+        else:
+            status = "ok" if count > 0 else "not_found"
+        lines = [line.strip() for line in (raw or "").splitlines() if line.strip()]
+        result = {"status": status, "cut": count, "steps": steps, "output": lines[-6:]}
+        if status == "error":
+            result["error"] = " | ".join(lines[-2:]) or "brak odpowiedzi urządzenia"
+        return result
 
     def __repr__(self):
         return f"<Router {self.name} {self.host}:{self.port}>"

@@ -27,8 +27,8 @@ SOURCE_METHODS = {
 
 
 class PPP:
-    def __init__(self, config, logger=None, routers=None, db=None, cache=None,
-                 comparator=None, executor=None, state=None):
+    def __init__(self, config, logger=None, routers=None, db=None, cache=None, comparator=None, executor=None,
+                 state=None, history=None):
         self.config = config or {}
         self.logger = logger or Logger()
         self.verbose = bool(self.config.get("verbose", False))
@@ -37,6 +37,7 @@ class PPP:
         self.cache = cache
         self.comparator = comparator
         self.executor = executor
+        self.history = history
         self.state = state
         cfg = self.config.get("pppoe", {}) or {}
         self.source = cfg.get("source", "router")
@@ -203,6 +204,11 @@ class PPP:
                 "expected": len(desired),
                 "duration_ms": int((time.time() - started) * 1000),
             })
+        if self.history is not None:
+            try:
+                self.history.sample(actual)
+            except Exception as exc:
+                self.logger.log("exception", f"history: {exc}", "PPPoE Watch")
 
         allow_missing = not failed_routers and not failed_sources
         if not allow_missing:
@@ -248,7 +254,7 @@ class PPP:
                 "offline": len(diff.missing), "orphaned": len(diff.orphaned),
                 "orphan_policy": diff.orphan_policy,
                 "duration_ms": int((time.time() - started) * 1000)}
-    
+
     def pppoe_watch(self):
         """Wątek: PPPoE_WATCH."""
         self.initialize()

@@ -47,9 +47,10 @@ class ActionExecutor:
 
         try:
             if action.kind == "coa":
-                result = self.radius.coa(action.username, action.down, action.up)
+                result = self.radius.coa(action.username, action.down, action.up,
+                                         router=action.router)
             elif action.kind == "disconnect":
-                result = self.radius.disconnect(action.username)
+                result = self.radius.disconnect(action.username, router=action.router)
             else:
                 result = {"status": "error", "error": f"nieznana akcja {action.kind}"}
         except Exception as exc:

@@ -18,13 +18,19 @@ from datetime import datetime, timedelta
 import threading
 import time
 
+import re
+
 # Kanoniczny format band = "down/up" [kbps].
 # W bazach ISAS/MMS: mir2_in = download (do klienta), mir2_out = upload.
 DB_BAND_DOWN = 5   # indeks kolumny mir2_in
 DB_BAND_UP = 6     # indeks kolumny mir2_out
 
-
 class DBConn:
+    """Połączenie z auto-reconnectem (mysql-connector: 'MySQL Connection not available')."""
+
+    RETRY_MARKERS = ("not available", "gone away", "lost connection", "closed",
+                     "broken pipe", "server has gone", "can't connect")
+
     def __init__(self, name, cfg, logger):
         self.name = name
         self.cfg = cfg or {}
@@ -32,11 +38,11 @@ class DBConn:
         self.driver = self.cfg.get("driver", "pgsql" if "dsn" in self.cfg else "mysql")
         self._conn = None
         self._lock = threading.RLock()
+        self.reconnects = 0
 
+    # ------------------------------------------------------------------ połączenie
     def connect(self):
         with self._lock:
-            if self._conn is not None:
-                return self._conn
             if not self.cfg:
                 self.logger.display("e1", f"brak konfiguracji bazy {self.name}", "DB")
                 return None
@@ -52,51 +58,107 @@ class DBConn:
                         collation=self.cfg.get("collation", "utf8mb4_unicode_ci"),
                         charset=self.cfg.get("charset", "utf8mb4"),
                         connection_timeout=int(self.cfg.get("connect_timeout", 10)),
+                        autocommit=True,
                     )
                 else:
                     import psycopg2
-                    self._conn = psycopg2.connect(self.cfg.get("dsn"),
-                                                  connect_timeout=int(self.cfg.get("connect_timeout", 10)))
+                    self._conn = psycopg2.connect(
+                        self.cfg.get("dsn"),
+                        connect_timeout=int(self.cfg.get("connect_timeout", 10)))
+                    self._conn.autocommit = True
                 self.logger.display("2v", f"connect {self.name}", "DB")
             except Exception as exc:
                 self._conn = None
                 self.logger.display("err", f"brak połączenia {self.name}: {exc}", "DB")
             return self._conn
 
+    def alive(self) -> bool:
+        conn = self._conn
+        if conn is None:
+            return False
+        try:
+            if self.driver == "mysql":
+                return bool(conn.is_connected())
+            return getattr(conn, "closed", 1) == 0
+        except Exception:
+            return False
+
+    def drop(self):
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def ensure(self):
+        if self.alive():
+            return self._conn
+        self.drop()
+        return self.connect()
+
+    def ping(self, reconnect=True) -> bool:
+        with self._lock:
+            if self._conn is None:
+                return False
+            try:
+                if self.driver == "mysql":
+                    self._conn.ping(reconnect=reconnect, attempts=1, delay=1)
+                    return True
+                if getattr(self._conn, "closed", 1) == 0:
+                    return True
+            except Exception:
+                pass
+            if reconnect:
+                self.drop()
+                return self.connect() is not None
+            return False
+
+    # ------------------------------------------------------------------ zapytania
+    def _is_conn_error(self, exc) -> bool:
+        text = str(exc).lower()
+        return any(marker in text for marker in self.RETRY_MARKERS)
+
+    def _execute(self, sql, params, fetch, dict_rows):
+        last_exc = None
+        for attempt in (1, 2):
+            conn = self.ensure()
+            if conn is None:
+                raise ConnectionError(f"{self.name}: brak połączenia")
+            cursor = None
+            try:
+                cursor = conn.cursor()
+                cursor.execute(sql, params or ())
+                if not fetch:
+                    return None
+                if dict_rows:
+                    columns = [c[0] for c in cursor.description or []]
+                    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+                return cursor.fetchall()
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 1 and self._is_conn_error(exc):
+                    self.reconnects += 1
+                    self.logger.display("e3", f"{self.name}: reconnect po '{exc}'", "DB")
+                    self.drop()
+                    continue
+                raise
+            finally:
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except Exception:
+                        pass
+        raise last_exc
+
     def query(self, sql, params=None, fetch=True):
         with self._lock:
-            conn = self.connect()
-            if conn is None:
-                raise ConnectionError(f"{self.name}: brak połączenia")
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, params or ())
-                if fetch:
-                    return cursor.fetchall()
-                conn.commit()
-                return None
-            finally:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
+            return self._execute(sql, params, fetch, False)
 
     def query_dict(self, sql, params=None):
-        """Jak query(), ale zwraca [dict] (nazwy kolumn z cursor.description)."""
         with self._lock:
-            conn = self.connect()
-            if conn is None:
-                raise ConnectionError(f"{self.name}: brak połączenia")
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, params or ())
-                columns = [c[0] for c in cursor.description]
-                return [dict(zip(columns, row)) for row in cursor.fetchall()]
-            finally:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
+            return self._execute(sql, params, True, True) or []
 
     def close(self):
         with self._lock:
@@ -108,13 +170,106 @@ class DBConn:
                     pass
                 self._conn = None
 
-
 class DB:
     def __init__(self, config=None, logger=None):
         self.logger = logger or Logger()
         self.config = config or {}
         self._conns = {}
         self.profile = True
+
+
+    # ------------------------------------------------------------------ radacct
+    IDENT_IP = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+    IDENT_UNIQUE = re.compile(r"^[0-9a-fA-F]{16,32}$")
+
+    def pppoe_history(self, ident, days=None, limit=25, active_only=False,
+                      username=None, ip=None, session_id=None, unique_id=None):
+        """Historia radacct: po login / acctuniqueid / acctsessionid / IPv4.
+
+        ZAWSZE z filtrem acctstarttime >= (tabela partycjonowana po acctstarttime).
+        """
+        cfg = self.config.get("radius", {}) or {}
+        days = int(days or cfg.get("history_days", 30))
+        limit = max(1, int(limit))
+        since = datetime.now() - timedelta(days=days)
+
+        ident = str(ident).strip() if ident is not None else None
+        if username:
+            where, value = "username = %s", str(username).lower()
+        elif unique_id:
+            where, value = "acctuniqueid = %s", str(unique_id)
+        elif session_id:
+            where, value = "acctsessionid = %s", str(session_id)
+        elif ip:
+            where, value = "framedipaddress = %s", str(ip)
+        elif ident:
+            if self.IDENT_IP.match(ident):
+                where, value = "framedipaddress = %s", ident
+            elif self.IDENT_UNIQUE.match(ident):
+                where, value = "acctuniqueid = %s", ident
+            elif "@" in ident:
+                where, value = "username = %s", ident.lower()
+            elif "-" in ident and ident.upper().startswith("AGR"):
+                where, value = "acctsessionid = %s", ident
+            else:
+                where, value = "username = %s", ident.lower()
+        else:
+            return []
+
+        sql = ("SELECT acctsessionid, acctuniqueid, username, nasipaddress, framedipaddress, "
+               "callingstationid, acctstarttime, acctupdatetime, acctstoptime, acctsessiontime, "
+               "acctinputoctets, acctoutputoctets, acctterminatecause, nasportid "
+               "FROM radacct WHERE " + where + " AND acctstarttime >= %s")
+        params = [value, since]
+        if active_only:
+            sql += " AND acctstoptime IS NULL"
+        sql += " ORDER BY acctstarttime DESC LIMIT %s"
+        params.append(limit)
+
+        try:
+            rows = self.conn("radius").query_dict(sql, tuple(params))
+        except Exception as exc:
+            self.logger.display("err", f"radacct: {exc}", "DB")
+            return []
+
+        out = []
+        for row in rows or []:
+            start, stop = row.get("acctstarttime"), row.get("acctstoptime")
+            seconds = row.get("acctsessiontime")
+            if seconds is None and start and stop:
+                seconds = int((stop - start).total_seconds())
+            out.append({
+                "session_id": row.get("acctsessionid"),
+                "unique_id": row.get("acctuniqueid"),
+                "username": row.get("username"),
+                "nas": row.get("nasipaddress"),
+                "ip": row.get("framedipaddress"),
+                "mac": row.get("callingstationid"),
+                "start": str(start) if start else None,
+                "update": str(row.get("acctupdatetime")) if row.get("acctupdatetime") else None,
+                "stop": str(stop) if stop else None,
+                "start_ts": start.timestamp() if start else None,
+                "stop_ts": stop.timestamp() if stop else None,
+                "duration": human_duration(seconds),
+                "rx": human_bytes(row.get("acctinputoctets")),
+                "tx": human_bytes(row.get("acctoutputoctets")),
+                "cause": row.get("acctterminatecause"),
+                "port": row.get("nasportid"),
+                "active": stop is None,
+            })
+        return out
+
+    def keepalive(self):
+        """Ping otwartych połączeń — wołane w pętli głównej."""
+        result = {}
+        for name, conn in list(self._conns.items()):
+            if conn._conn is None:
+                continue
+            try:
+                result[name] = conn.ping(reconnect=True)
+            except Exception:
+                result[name] = False
+        return result
 
     # ------------------------------------------------------------------ połączenia
     def conn(self, name: str) -> DBConn:
@@ -468,14 +623,15 @@ class DB:
                 "SELECT * FROM radius.pppoe_acct WHERE ip = %s", (ip,))
         return None
 
-    def session_id(self, username):
-        """(acctsessionid, nasipaddress) aktywnej sesji - potrzebne do CoA/Disconnect."""
-        rows = self.conn("radius").query("""
-            SELECT acctsessionid, nasipaddress, framedipaddress
-            FROM radacct
-            WHERE username = %s AND acctstoptime IS NULL
-            ORDER BY acctstarttime DESC LIMIT 1
-        """, (username,))
+    def session_id(self, username, days=None):
+        """(acctsessionid, nasipaddress, framedipaddress, acctuniqueid) aktywnej sesji."""
+        days = int(days or (self.config.get("radius", {}) or {}).get("active_session_days", 30))
+        since = datetime.now() - timedelta(days=days)
+        rows = self.conn("radius").query(
+            "SELECT acctsessionid, nasipaddress, framedipaddress, acctuniqueid "
+            "FROM radacct WHERE username = %s AND acctstoptime IS NULL "
+            "AND acctstarttime >= %s ORDER BY acctstarttime DESC LIMIT 1",
+            (str(username), since))
         return rows or None
 
     def isas_speed(self, username):
