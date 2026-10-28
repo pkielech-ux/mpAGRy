@@ -1,0 +1,51 @@
+<component name="InspectionProjectProfileManager">
+  <profile version="1.0">
+    <option name="myName" value="Project Default" />
+    <inspection_tool class="PyBroadExceptionInspection" enabled="false" level="WEAK WARNING" enabled_by_default="false" />
+    <inspection_tool class="PyCompatibilityInspection" enabled="true" level="WARNING" enabled_by_default="true">
+      <option name="ourVersions">
+        <value>
+          <list size="4">
+            <item index="0" class="java.lang.String" itemvalue="3.14" />
+            <item index="1" class="java.lang.String" itemvalue="3.13" />
+            <item index="2" class="java.lang.String" itemvalue="3.12" />
+            <item index="3" class="java.lang.String" itemvalue="3.11" />
+          </list>
+        </value>
+      </option>
+    </inspection_tool>
+    <inspection_tool class="PyPackageRequirementsInspection" enabled="true" level="WARNING" enabled_by_default="true">
+      <option name="ignoredPackages">
+        <list>
+          <option value="chardet" />
+          <option value="enum34" />
+          <option value="idna" />
+          <option value="ipaddress" />
+          <option value="keyring" />
+          <option value="keyrings.alt" />
+          <option value="psycopg2" />
+          <option value="pyasn1" />
+          <option value="pycrypto" />
+          <option value="pygobject" />
+          <option value="python-apt" />
+          <option value="pyxdg" />
+          <option value="SecretStorage" />
+          <option value="six" />
+          <option value="dill" />
+          <option value="termcolor" />
+          <option value="jsoncomment" />
+          <option value="mysql-connector-python" />
+          <option value="reprint" />
+          <option value="prettytable" />
+        </list>
+      </option>
+    </inspection_tool>
+    <inspection_tool class="PyUnresolvedReferencesInspection" enabled="true" level="WARNING" enabled_by_default="true">
+      <option name="ignoredIdentifiers">
+        <list>
+          <option value="automation.trex_control_plane.interactive.trex.common.services.trex_service_int.*" />
+        </list>
+      </option>
+    </inspection_tool>
+  </profile>
+</component>
