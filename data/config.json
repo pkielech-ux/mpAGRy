@@ -30,7 +30,7 @@
     "enable": true,
     "host": "127.0.0.1",
     "port": 8088,
-    "token": "${MPAGR_API_TOKEN:-zmien-mnie}"
+    "token": "${MPAGR_API_TOKEN:-sq1mHujInsgw8O5jNBeRwcijYzB2cP3b}"
   },
 
   "router": {
@@ -47,7 +47,7 @@
 
   "pppoe": {
     "source": "router",
-    "watch_interval": null,
+    "watch_interval": 60,
     "min_uptime": 300,
     "coa_min_uptime": 0,
     "action_cooldown": 600,

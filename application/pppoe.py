@@ -224,8 +224,8 @@ class PPP:
                                     "PPPoE Watch")
             for item in diff.ignored:
                 self.logger.display("2v", f"ignored {item['ip']}: {item.get('reason')}", "PPPoE Watch")
-            for item in diff.missing:
-                self.logger.display("2v", f"offline {item['ip']} ({item['username']})", "PPPoE Watch")
+#            for item in diff.missing:
+#                self.logger.display("2v", f"offline {item['ip']} ({item['username']})", "PPPoE Watch")
         for result in results:
             if result.get("status") == "error":
                 self.logger.display("e2", f"{result.get('kind')} {result.get('username')}: "
