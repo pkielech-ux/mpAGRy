@@ -112,10 +112,18 @@ class Router:
         self._lock = threading.RLock()
         self.last_error = None
         self.last_ok = None
+        self.logger = logger or Logger()
+        self._client = None
+        self._chan = None
+        self._lock = threading.RLock()
+        self.last_error = None
+        self.last_ok = None
+        self.terminate_command = None          # np. "cut access-user username {username}"
+        self.raw_exclude = set()               # parametry pomijane w client.raw
 
     @classmethod
-    def from_config(cls, name, cfg, logger=None):
-        return cls(
+    def from_config(cls, name, cfg, logger=None, raw_exclude=()):
+        router = cls(
             name=name,
             host=cfg.get("host"),
             port=cfg.get("port", 22),
@@ -126,6 +134,9 @@ class Router:
             command_timeout=cfg.get("command_timeout", 300),
             logger=logger,
         )
+        router.terminate_command = cfg.get("terminate_command")
+        router.raw_exclude = set(raw_exclude or ())
+        return router
 
     # ------------------------------------------------------------------ połączenie
     def connect(self):
@@ -251,6 +262,7 @@ class Router:
         return self.parse_access_users(self.send_command(cmd))
 
     def to_pppoe_clients(self, users, client_cls=ClientPPPoE, ip6_network=None) -> dict:
+        """AccessUsers -> {pppoe_ip: client_cls}; każdy klient dostaje PEŁNE raw params."""
         ip6_network = ip6_network or _default_ip6_network
 
         sessions = []
@@ -279,8 +291,6 @@ class Router:
             mac = params.get("Calling-station-id") or params.get("User MAC", "").replace("-", "")
             tmp.mac = (mac or "").lower()
 
-            # rate-limit jak w accelu: "down/up" w kbps
-            # (Outbound = do klienta = download, Inbound = od klienta = upload)
             down = _int(params.get("Outbound cir"))
             up = _int(params.get("Inbound cir"))
             tmp.band = f"{down}/{up}" if down is not None and up is not None else None
@@ -290,14 +300,22 @@ class Router:
             tmp.state = "active" if state == "used" else state
 
             tmp.rx_bytes = _counter(params, "Up bytes number(high,low)") + \
-                _counter(params, "IPV6 Up bytes number(high,low)")
+                           _counter(params, "IPV6 Up bytes number(high,low)")
             tmp.tx_bytes = _counter(params, "Down bytes number(high,low)") + \
-                _counter(params, "IPV6 Down bytes number(high,low)")
+                           _counter(params, "IPV6 Down bytes number(high,low)")
             tmp.rx_pkts = _counter(params, "Up packets number(high,low)") + \
-                _counter(params, "IPV6 Up packets number(high,low)")
+                          _counter(params, "IPV6 Up packets number(high,low)")
             tmp.tx_pkts = _counter(params, "Down packets number(high,low)") + \
-                _counter(params, "IPV6 Down packets number(high,low)")
+                          _counter(params, "IPV6 Down packets number(high,low)")
             tmp.uptime = _hms_to_seconds(params.get("Online time (h:min:sec)"))
+
+            # ---- PEŁNE DANE: wszystko, co zwrócił router ----
+            raw = {k: v for k, v in params.items() if k not in self.raw_exclude}
+            raw["_router"] = self.name
+            raw["_iface"] = tmp.iface
+            raw["_collected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            tmp.raw = raw
+            tmp.collected_at = time.time()
 
             clients[tmp.pppoe_ip] = tmp
         return clients
@@ -309,6 +327,15 @@ class Router:
         self.last_error = None
         return clients
 
+    def cut_access_user(self, username, command=None):
+        """Wymusza rozłączenie sesji po stronie Huaweia (cut access-user)."""
+        if not SAFE_USERNAME_RE.match(str(username)):
+            raise ValueError(f"Niedozwolone znaki w nazwie użytkownika: {username!r}")
+        template = command or self.terminate_command or "cut access-user username {username}"
+        output = self.send_command(template.format(username=username))
+        return [line.strip() for line in output.strip().splitlines()[-4:] if line.strip()]
+
+
     def __repr__(self):
         return f"<Router {self.name} {self.host}:{self.port}>"
 
@@ -316,12 +343,18 @@ class Router:
 class RouterPool:
     def __init__(self, config: dict, logger=None):
         self.logger = logger or Logger()
+        raw_exclude = ((config.get("pppoe") or {}).get("raw_exclude") or [])
         self.routers = []
         for name, cfg in (config.get("router") or {}).items():
-            self.routers.append(Router.from_config(name, cfg or {}, self.logger))
+            self.routers.append(Router.from_config(name, cfg or {}, self.logger, raw_exclude))
         if not self.routers:
             self.logger.display("e1", "brak routerów w config.json -> router", "ROUTER")
 
+    def get(self, name):
+        for router in self.routers:
+            if router.name == name:
+                return router
+        return None
     def collect(self, client_cls=ClientPPPoE, ip6_network=None, only=None):
         """Zwraca (clients, failed_router_names)."""
         clients = {}

@@ -77,12 +77,13 @@ class StateStore(_Base):
 class SessionCache(_Base):
     """Aktualne sesje PPPoE z routerów: hash ip -> json."""
 
-    def put_many(self, clients: dict, meta: dict | None = None):
+    def put_many(self, clients: dict, meta: dict | None = None, include_raw: bool = True):
         key = self.key("cache", "sessions")
         pipe = self.r.pipeline()
         pipe.delete(key)
         if clients:
-            mapping = {ip: json.dumps(c.to_dict(), default=str) for ip, c in clients.items()}
+            mapping = {ip: json.dumps(c.to_dict(include_raw=include_raw), default=str)
+                       for ip, c in clients.items()}
             pipe.hset(key, mapping=mapping)
         pipe.set(self.key("cache", "sessions_ts"), time.time())
         if meta:

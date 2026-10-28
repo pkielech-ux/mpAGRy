@@ -30,7 +30,18 @@
     "enable": true,
     "host": "127.0.0.1",
     "port": 8088,
-    "token": "${MPAGR_API_TOKEN:-sq1mHujInsgw8O5jNBeRwcijYzB2cP3b}"
+    "token": "${MPAGR_API_TOKEN:-dupa1234}",
+    "tls": {
+      "enabled": true,
+      "certfile": "/etc/mpagr/tls/cert.pem",
+      "keyfile": "/etc/mpagr/tls/key.pem"
+    }
+  },
+
+  "shell": {
+    "history": "~/.mpagr_history",
+    "vi_mode": true,
+    "width": 100
   },
 
   "router": {
@@ -38,25 +49,41 @@
       "host": "192.168.100.34",
       "port": 55222,
       "username": "pkielech",
-      "password": "DKWkupa12!@",
+      "password": "22222",
       "key_file": null,
       "timeout": 30,
-      "command_timeout": 300
+      "command_timeout": 300,
+      "terminate_command": "cut access-user username {username}"
     }
   },
 
   "pppoe": {
     "source": "router",
-    "watch_interval": 60,
+    "watch_interval": 100,
     "min_uptime": 300,
     "coa_min_uptime": 0,
     "action_cooldown": 600,
     "actions_via_queue": false,
-    "disconnect_missing": true,
+
+    "orphan_policy": "report",
+    "cache_raw": true,
+    "raw_exclude": ["User password", "User account ID"],
+
+    "allow_router_terminate": true,
+    "terminate_command": "cut access-user username {username}",
+
     "reconnect_on": ["pppoe_ip6", "pppoe_ip6_dp", "username"],
     "sources": ["isas", "mms", "wwnet", "test", "deny"],
     "missing_guard": {"enabled": true, "max_actions": 25, "max_ratio": 0.3},
     "queues": {"max_per_loop": 100},
+
+    "diagnostics": {
+      "nat444_days": 7,
+      "history_limit": 25,
+      "max_targets": 25,
+      "offline_log": "debug"
+    },
+
     "accel": {
       "enabled": false,
       "host": "localhost",
@@ -75,6 +102,13 @@
       "up": "Huawei-Input-Average-Rate",
       "unit": "Huawei-AVpair"
     }
+  },
+
+  "nat444": {
+    "database": "radius",
+    "table": "nat444log",
+    "default_days": 7,
+    "max_rows": 500
   },
 
   "mysql": {

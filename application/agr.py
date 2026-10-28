@@ -12,6 +12,7 @@ from .client import ClientPPPoE
 from .compare import Action, Comparator
 from .config import ConfigLoader
 from .db import DB
+from .diagnostics import Diagnostics
 from .jobs import JobManager
 from .logger import Logger
 from .mem import Mem
@@ -57,6 +58,11 @@ class MPAGR:
         self.jobs.register("disconnect", self._job_disconnect)
         self.jobs.register("poll", self._job_poll)
         self.jobs.register("refresh", self._job_refresh)
+
+
+
+        self.diag = Diagnostics(self, self.logger)
+        self.jobs.register("terminate", self._job_terminate)
 
         self._threads = {}
         self._lock_fh = None
@@ -136,6 +142,24 @@ class MPAGR:
         self.cache.put_many(actual, meta={"failed_routers": failed, "refresh": True})
         return {"status": "ok", "sessions": len(actual), "failed_routers": failed}
 
+    def _job_terminate(self, payload):
+        return self.diag.terminate(
+            payload.get("field", "login"), payload.get("match"),
+            payload.get("router"), method=payload.get("method", "radius"),
+            force=bool(payload.get("force")), dry_run=payload.get("dry_run"),
+            reason=payload.get("reason") or "api",
+        )
+
+    def diag_refresh(self, router=None):
+        """Synchroniczne odświeżenie cache (dla shell)."""
+        only = [router] if router else None
+        actual, failed = self.routers.collect(ClientPPPoE, self.ppp.ip6_network, only=only)
+        self.cache.put_many(actual, include_raw=self.ppp.cache_raw,
+                            meta={"refresh": True, "failed_routers": failed})
+        return {"title": "refresh", "count": len(actual), "kv": [
+            {"title": "refresh", "items": [["sesje", len(actual)],
+                                           ["padłe routery", failed or "-"]]}],
+                "tables": []}
     # ------------------------------------------------------------------ status
     def status(self):
         return {
@@ -163,13 +187,20 @@ class MPAGR:
         import uvicorn
         cfg = self.cfg.get("api", {}) or {}
         app = create_app(self)
-        config = uvicorn.Config(app, host=cfg.get("host", "127.0.0.1"),
-                                port=int(cfg.get("port", 8088)), log_level="warning")
+        tls = (cfg.get("tls") or {})
+        scheme = "https" if tls.get("enabled") else "http"
+        config = uvicorn.Config(
+            app, host=cfg.get("host", "127.0.0.1"), port=int(cfg.get("port", 8088)),
+            log_level="warning",
+            ssl_certfile=tls.get("certfile") if tls.get("enabled") else None,
+            ssl_keyfile=tls.get("keyfile") if tls.get("enabled") else None,
+        )
         self._api_server = uvicorn.Server(config)
         thread = threading.Thread(target=self._api_server.run, name="API", daemon=True)
         thread.start()
         self._threads["API"] = thread
-        self.logger.display("1v", f"API http://{cfg.get('host')}:{cfg.get('port')}", "API")
+        self.logger.display("1v", f"API {scheme}://{cfg.get('host')}:{cfg.get('port')} "
+                                  f"(web: /ui, docs: /docs)", "API")
         return thread
 
     # ------------------------------------------------------------------ pętla główna

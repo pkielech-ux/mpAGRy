@@ -22,6 +22,25 @@ import sys
 from application.agr import VERSION, MPAGR
 from application.mem import Mem
 
+def cmd_shell(args):
+    from application.shell import Shell
+    app = MPAGR(args.config)
+    return Shell(app).run()
+
+
+def cmd_web(args):
+    app = MPAGR(args.config)
+    if not app.acquire_lock():
+        return 1
+    try:
+        app.start_api()
+        print(f"web: {'https' if (app.cfg.get('api', {}).get('tls', {}) or {}).get('enabled') else 'http'}"
+              f"://{app.cfg['api']['host']}:{app.cfg['api']['port']}/ui")
+        for thread in list(app._threads.values()):
+            thread.join()
+    except KeyboardInterrupt:
+        app.shutdown()
+    return 0
 
 def usage():
     print(f"MPAGR v{VERSION}")
@@ -124,6 +143,9 @@ def main(argv=None):
     dis = sub.add_parser("dis", help="Disconnect-Request")
     dis.add_argument("login")
     dis.set_defaults(func=cmd_dis)
+
+    sub.add_parser("shell", help="konsola shell (prompt_toolkit)").set_defaults(func=cmd_shell)
+    sub.add_parser("web", help="konsola web (/ui, HTTPS)").set_defaults(func=cmd_web)
 
     sub.add_parser("version", help="wersja").set_defaults(
         func=lambda args: (print(f"MPAGR v{VERSION}"), 0)[1])

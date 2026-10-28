@@ -65,6 +65,8 @@ class Diff:
         self.missing: list[dict] = []      # jest w DB, nie ma na routerze
         self.orphaned: list[dict] = []      # jest na routerze, nie ma w DB
         self.blocked_reason: str | None = None
+        self.reported_orphans: list = []
+        self.orphan_policy: str = "report"
 
     def add(self, action: Action):
         self.actions.append(action)
@@ -72,11 +74,13 @@ class Diff:
     def to_dict(self):
         return {
             "ts": time.time(),
+            "orphan_policy": self.orphan_policy,
             "actions": [a.to_dict() for a in self.actions],
             "changed": self.changed[:200],
             "ignored": self.ignored[:200],
             "missing_count": len(self.missing),
             "orphaned_count": len(self.orphaned),
+            "reported_orphans": len(self.reported_orphans),
             "blocked_reason": self.blocked_reason,
         }
 
@@ -94,7 +98,10 @@ class Comparator:
         self.logger = logger or Logger()
         cfg = (config or {}).get("pppoe", {}) or {}
         self.reconnect_on = set(cfg.get("reconnect_on", ["pppoe_ip6", "pppoe_ip6_dp", "username"]))
-        self.disconnect_missing = bool(cfg.get("disconnect_missing", True))
+        policy = str(cfg.get("orphan_policy")
+                     or ("terminate" if cfg.get("disconnect_missing", False) else "report")).lower()
+        self.orphan_policy = policy if policy in ("report", "terminate", "ignore") else "report"
+        self.disconnect_missing = self.orphan_policy == "terminate"
         self.coa_min_uptime = int(cfg.get("coa_min_uptime", 0))
         self.min_uptime = int(cfg.get("min_uptime", 300))
         guard = cfg.get("missing_guard", {}) or {}
@@ -132,28 +139,45 @@ class Comparator:
         actual_keys = set(actual)
         desired_keys = set(desired)
 
-        # 1) sesje nieznane źródłom DB -> disconnect (z guardem bezpieczeństwa)
+        diff.orphan_policy = self.orphan_policy
+
+        # 1) sesje na routerze, których nie ma w źródłach DB -> wg polityki
         orphaned = sorted(actual_keys - desired_keys)
-        for ip in orphaned:
-            client = actual[ip]
-            diff.orphaned.append({"ip": ip, "username": client.username, "router": client.router})
-        if orphaned and self.disconnect_missing:
-            reason = None
+        diff.orphaned = [{"ip": ip, "username": actual[ip].username,
+                          "router": actual[ip].router} for ip in orphaned]
+
+        if orphaned:
             if not allow_missing:
-                reason = "niepełne dane (padło źródło/router) - pomijam disconnecty"
-            elif self.guard_enabled and len(orphaned) > self.guard_max and \
-                    len(orphaned) > self.guard_ratio * max(1, len(actual_keys)):
-                reason = (f"guard: {len(orphaned)} sierot z {len(actual_keys)} sesji "
-                          f"({len(orphaned) / max(1, len(actual_keys)):.0%})")
-            if reason:
-                diff.blocked_reason = reason
-                self.logger.display("e1", f"Blokada akcji: {reason}", "COMPARE")
-            else:
-                for ip in orphaned:
-                    client = actual[ip]
-                    diff.add(Action("disconnect", client.username, ip, client.router,
-                                    "sesja nie występuje w źródłach DB",
-                                    sources=[client.src or ""]))
+                diff.blocked_reason = ("niepełne dane (padło źródło/router) - "
+                                       "pomijam akcje dla sierot")
+            elif self.orphan_policy == "ignore":
+                pass
+            elif self.orphan_policy == "report":
+                diff.reported_orphans = diff.orphaned[:200]
+                if self.logger.verbose:
+                    self.logger.display("1v", f"osierocone sesje (report): {len(orphaned)}",
+                                        "COMPARE")
+                    for item in diff.reported_orphans[:20]:
+                        self.logger.display("2v", f"  {item['ip']} {item['username']} "
+                                                  f"@ {item['router']}", "COMPARE")
+            else:  # terminate
+                reason = None
+                if self.guard_enabled and len(orphaned) > self.guard_max and \
+                        len(orphaned) > self.guard_ratio * max(1, len(actual_keys)):
+                    reason = (f"guard: {len(orphaned)} sierot z {len(actual_keys)} sesji "
+                              f"({len(orphaned) / max(1, len(actual_keys)):.0%})")
+                if reason:
+                    diff.blocked_reason = reason
+                    self.logger.display("e1", f"Blokada akcji: {reason}", "COMPARE")
+                else:
+                    for ip in orphaned:
+                        client = actual[ip]
+                        diff.add(Action("disconnect", client.username, ip, client.router,
+                                        "sesja nie występuje w źródłach DB",
+                                        sources=[client.src or ""]))
+
+            if diff.blocked_reason:
+                self.logger.display("e1", f"Blokada akcji: {diff.blocked_reason}", "COMPARE")
 
         # 2) sesje w DB, których nie ma na routerze -> nic (klient offline)
         for ip in sorted(desired_keys - actual_keys):
