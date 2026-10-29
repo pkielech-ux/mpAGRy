@@ -1,4 +1,5 @@
-"""Konsola shell MPAGR — pełny ekran, prompt na dole, historia jak w bashu.
+"""Konsola shell MPAGR - tabele ASCII, historia jak w bashu, prompt na dole,
+audyt komend (TACACS accounting + log "kto co").
 
 ./main.py shell [--plain]
 """
@@ -11,8 +12,6 @@ import sys
 
 from .table import banner, render, terminal_width
 
-# --------------------------------------------------------------- prompt_toolkit
-# Import opcjonalny: brak biblioteki NIE może wywalić modułu (fallback: readline).
 PromptSession = None
 AutoSuggestFromHistory = None
 CompleteStyle = None
@@ -23,12 +22,10 @@ InMemoryHistory = None
 Style = None
 PROMPT_TOOLKIT = False
 PROMPT_TOOLKIT_ERROR = None
-
 MISSING = []
 
 
 def _imp(dotted):
-    """Import pojedynczego symbolu — brak jednego NIE psuje pozostałych."""
     module, _, symbol = dotted.rpartition(".")
     try:
         return getattr(__import__(module, fromlist=[symbol]), symbol)
@@ -44,7 +41,6 @@ FormattedText = _imp("prompt_toolkit.formatted_text.FormattedText")
 FileHistory = _imp("prompt_toolkit.history.FileHistory")
 InMemoryHistory = _imp("prompt_toolkit.history.InMemoryHistory")
 Style = _imp("prompt_toolkit.styles.Style")
-# CompleteStyle przeniesiono w 3.x: najpierw shortcuts, potem completion
 CompleteStyle = (_imp("prompt_toolkit.shortcuts.CompleteStyle")
                  or _imp("prompt_toolkit.completion.CompleteStyle"))
 
@@ -53,21 +49,21 @@ PROMPT_TOOLKIT = all(x is not None for x in (PromptSession, NestedCompleter,
                                              InMemoryHistory, Style))
 PROMPT_TOOLKIT_ERROR = ", ".join(MISSING) or None
 
-
 HELP_ROWS = [
-    ["status", "stan procesu, cache, routerów, DB"],
-    ["refresh [router]", "odśwież cache sesji z routerów"],
+    ["status", "stan procesu, cache, routerow, DB"],
+    ["refresh [router]", "odswiez cache sesji z routerow"],
     ["pppoe stats", "statystyki (tabele + SUM)"],
     ["pppoe show <pole> <fraza> [router]", "szukaj sesji (ip|login|client|ip6|pd|if|mac|band|state)"],
     ["pppoe show all [router]", "wszystkie sesje z cache"],
-    ["pppoe terminate <pole> <fraza> [router] [--ssh] [--force]", "rozłącz (domyślnie RADIUS)"],
-    ["client show <ip|login> [--days N] [--raw]", "pełna diagnostyka"],
+    ["pppoe terminate <pole> <fraza> [router] [--ssh] [--force]", "rozlacz (domyslnie RADIUS)"],
+    ["client show <ip|login> [--days N] [--raw]", "pelna diagnostyka"],
     ["client history <ip|login> [--days N] [--limit N] [--active]", "radacct"],
     ["client nat444 <ip> [--days N] [--active]", "NAT444 (public IP + porty)"],
-    ["client timeline <ip|login> [--days N]", "oś czasu (sesje, adresacje, NAT)"],
-    ["actions [N]", "lista akcji (COA/Disconnect) z wynikiem"],
-    ["action <id>", "szczegóły jednej akcji"],
+    ["client timeline <ip|login> [--days N]", "os czasu (sesje, adresacje, NAT)"],
+    ["actions [N]", "lista akcji COA/Disconnect"],
+    ["action <id>", "szczegoly jednej akcji"],
     ["router", "routery z config.json"],
+    ["whoami", "kto korzysta z konsoli"],
     ["history [N] | !N | !! | log [N] | clear | help | exit", ""],
 ]
 
@@ -93,9 +89,34 @@ class Shell:
         self.clear_on_start = bool(cfg.get("clear", True))
         self.width = int(cfg.get("width") or 0)
         self.plain = plain
+        self.principal = None                       # v8: kto uzywa konsoli
+        self.auth = getattr(ctx, "auth", None)
         self._commands = []
         self._session = None
         self._readline = None
+
+    # ---------------------------------------------------------------- audyt
+    def _audit(self, line, status="ok"):
+        """Raport komendy: TACACS accounting + log 'kto co' (bez warunkowych przypisan)."""
+        principal = getattr(self, "principal", None)
+        auth = getattr(self, "auth", None)
+        if principal is None or auth is None:
+            return
+        text = str(line or "").strip()
+        if not text:
+            return
+        command, _sep, rest = text.partition(" ")
+        handler = getattr(auth, "account_command", None)
+        if not callable(handler):
+            self.logger.display("1v", "audit: brak auth.account_command", "SHELL")
+            return
+        try:
+            handler(principal, command, rest, status=status)
+        except Exception as exc:
+            self.logger.log("exception", "audit: %s" % exc, "SHELL")
+    def who(self):
+        principal = getattr(self, "principal", None)
+        return principal.label() if principal is not None else "-"
 
     # ---------------------------------------------------------------- render
     def _width(self):
@@ -108,7 +129,7 @@ class Shell:
             print(payload)
             return
         for block in payload.get("kv") or []:
-            print(render(["parametr", "wartość"], block.get("items") or [],
+            print(render(["parametr", "wartosc"], block.get("items") or [],
                          title=block.get("title"), width=self._width(), header_align="l"))
         for table in payload.get("tables") or []:
             print(render(table.get("columns") or [], table.get("rows") or [],
@@ -119,14 +140,13 @@ class Shell:
         for note in payload.get("notes") or []:
             print("  \033[90m%s\033[0m" % note)
         if payload.get("show_count") and payload.get("count") is not None:
-            print("  wyników: %s" % payload["count"])
+            print("  wynikow: %s" % payload["count"])
         if payload.get("error"):
             print("\n\033[91m%s\033[0m" % payload["error"])
 
     def _emit_flat(self, data, title="status"):
-        rows = [[key, value] for key, value in self._walk(data)]
-        print(render(["parametr", "wartość"], rows, title=title,
-                     width=self._width(), header_align="l"))
+        print(render(["parametr", "wartosc"], [[k, v] for k, v in self._walk(data)],
+                     title=title, width=self._width(), header_align="l"))
 
     def _walk(self, data, prefix=""):
         for key, value in (data or {}).items():
@@ -185,8 +205,7 @@ class Shell:
         if line.startswith("!"):
             match = HISTORY_RE.match(line)
             if match:
-                idx = match.group("idx") or ""
-                idx = idx.rstrip("!")
+                idx = (match.group("idx") or "").rstrip("!")
                 if idx:
                     try:
                         line = self._commands[int(idx) - 1]
@@ -200,14 +219,16 @@ class Shell:
                     print("pusta historia")
                     return
             else:
-                print("użycie: !N (numer z 'history') albo !! (ostatnie)")
+                print("uzycie: !N (numer z 'history') albo !! (ostatnie)")
                 return
+
         self._commands.append(line)
+        self._audit(line)
 
         try:
             tokens = shlex.split(line)
         except ValueError as exc:
-            print("błąd składni: %s" % exc)
+            print("blad skladni: %s" % exc)
             return
         if not tokens:
             return
@@ -217,8 +238,15 @@ class Shell:
             if cmd in ("exit", "quit"):
                 raise SystemExit(0)
             elif cmd == "help":
-                print(render(["polecenie", "opis"], HELP_ROWS, title="MPAGR — pomoc",
+                print(render(["polecenie", "opis"], HELP_ROWS, title="MPAGR - pomoc",
                              width=self._width()))
+            elif cmd == "whoami":
+                self._emit({"kv": [{"title": "Konsola", "items": [
+                    ["uzytkownik", self.who()],
+                    ["metoda", getattr(self.principal, "method", "-")],
+                    ["rola", getattr(self.principal, "role", "-")],
+                    ["team", getattr(self.principal, "team", "-")],
+                ]}], "tables": []})
             elif cmd == "clear":
                 os.system("clear")
             elif cmd == "status":
@@ -227,7 +255,8 @@ class Shell:
                 print(render(["baza", "stan"],
                              [[k, "OK" if v else "FAIL"]
                               for k, v in (status.get("db") or {}).items()],
-                             title="Bazy danych", width=self._width(), align={"stan": "c"}))
+                             title="Bazy danych", width=self._width(),
+                             align={"stan": "c"}))
             elif cmd == "refresh":
                 self._emit(self.ctx.diag_refresh(tokens[1] if len(tokens) > 1 else None))
             elif cmd == "history":
@@ -296,7 +325,7 @@ class Shell:
                 ["pppoe stats", "statystyki"],
                 ["pppoe show <pole> <fraza> [router]", "szukaj sesji"],
                 ["pppoe show all [router]", "wszystkie sesje"],
-                ["pppoe terminate <pole> <fraza> [router] [--ssh]", "rozłącz"],
+                ["pppoe terminate <pole> <fraza> [router] [--ssh]", "rozlacz"],
             ], title="pppoe", width=self._width()))
 
     def _client(self, args):
@@ -329,7 +358,7 @@ class Shell:
             data = self.diag.timeline(plain[0], days=opts.get("days"))
             rows = [[lane["label"], bar.get("from"), bar.get("to"), bar.get("label") or ""]
                     for lane in data.get("lanes") or [] for bar in lane.get("bars") or []]
-            print(render(["oś", "od", "do", "wartość"], rows,
+            print(render(["os", "od", "do", "wartosc"], rows,
                          title="timeline %s (%s dni)" % (data.get("login") or data.get("ip"),
                                                          data.get("days")),
                          width=self._width()))
@@ -337,10 +366,10 @@ class Shell:
                 print("  \033[90m%s\033[0m" % note)
         else:
             print(render(["polecenie", "opis"], [
-                ["client show <ip|login> [--days N] [--raw]", "pełna diagnostyka"],
+                ["client show <ip|login> [--days N] [--raw]", "pelna diagnostyka"],
                 ["client history <ip|login> [--days N] [--limit N]", "radacct"],
                 ["client nat444 <ip> [--days N] [--active]", "NAT444"],
-                ["client timeline <ip|login> [--days N]", "oś czasu"],
+                ["client timeline <ip|login> [--days N]", "os czasu"],
             ], title="client", width=self._width()))
 
     # ---------------------------------------------------------------- historia
@@ -369,10 +398,11 @@ class Shell:
             version = self.ctx.status().get("version") or "-"
         except Exception:
             version = "-"
+        who = self.who()
         width = self._width()
-        line1 = (" %s | MPAGR %s | sesje %s | cache %ss | jobs %s | %s"
-                 % (label, version, sessions, age, jobs, summary))
-        line2 = " ↑↓ historia   Ctrl-R szukaj   Tab dopełnia   help   exit "
+        line1 = (" %s | MPAGR %s | %s | sesje %s | cache %ss | jobs %s | %s"
+                 % (label, version, who, sessions, age, jobs, summary))
+        line2 = " up/down historia   Ctrl-R szukaj   Tab dopelnia   help   exit "
         return FormattedText([
             ("class:toolbar", "\n" + line1[:width].ljust(width)),
             ("class:toolbar", "\n"),
@@ -388,7 +418,7 @@ class Shell:
         return NestedCompleter.from_nested_dict({
             "help": None, "status": None, "clear": None, "exit": None, "log": None,
             "history": None, "actions": None, "action": None, "router": None,
-            "refresh": routers,
+            "whoami": None, "refresh": routers,
             "pppoe": {"stats": None, "show": fields,
                       "terminate": {"login": None, "username": None, "ip": None,
                                     "client": None, "mac": None}},
@@ -403,43 +433,16 @@ class Shell:
             pass
         lines = ["MPAGR %s  -  MULTIPLAY AGR management" % version]
         try:
-            lines.append("%s  |  %s router(ow)  |  verbose=%s  |  dry_run=%s"
+            lines.append("%s  |  %s router(ow)  |  %s  |  verbose=%s  |  dry_run=%s"
                          % (getattr(self.ctx, "host_label", "mpagr"),
-                            len(self.diag.routers()), self.ctx.cfg.get("verbose"),
-                            self.ctx.cfg.get("dry_run")))
+                            len(self.diag.routers()), self.who(),
+                            self.ctx.cfg.get("verbose"), self.ctx.cfg.get("dry_run")))
         except Exception:
             pass
         print(banner(lines, width=self._width()))
-        print("\033[90m↑↓ historia | Ctrl-R szukaj | Tab dopełnia | Ctrl-D/exit kończy\033[0m")
+        print("\033[90mup/down historia | Ctrl-R szukaj | Tab dopelnia | Ctrl-D/exit konczy\033[0m")
 
     # ---------------------------------------------------------------- petla
-    def run(self):
-        interactive = sys.stdin.isatty()
-        if self.clear_on_start and not self.plain and interactive:
-            os.system("clear")
-        self._welcome()
-
-        if not sys.stdin.isatty():            # pipe / cron / CI -> tryb plain
-            return self._run_plain()
-        if not PROMPT_TOOLKIT:
-            print("\033[93mprompt_toolkit niedostępny (%s) — tryb plain (readline).\033[0m"
-                  % PROMPT_TOOLKIT_ERROR)
-            print("\033[90mzainstaluj: %s -m pip install prompt_toolkit\033[0m" % sys.executable)
-            return self._run_plain()
-        if self.plain or not interactive:
-            return self._run_plain()
-
-        self._session = self._make_session()
-        while True:
-            try:
-                line = self._session.prompt([("class:prompt", "mpagr> ")])
-            except KeyboardInterrupt:
-                continue
-            except EOFError:
-                break
-            self.execute(line)
-        return 0
-
     def _make_session(self):
         options = {
             "history": self._history(),
@@ -459,6 +462,33 @@ class Shell:
         if CompleteStyle is not None:
             options["complete_style"] = CompleteStyle.MULTI_COLUMN
         return PromptSession(**options)
+
+    def run(self):
+        interactive = bool(getattr(sys.stdin, "isatty", lambda: False)())
+        if self.clear_on_start and not self.plain and interactive:
+            os.system("clear")
+        self._welcome()
+
+        if not interactive:
+            return self._run_plain()
+        if not PROMPT_TOOLKIT:
+            print("\033[93mprompt_toolkit niedostepny (%s) - tryb plain (readline).\033[0m"
+                  % PROMPT_TOOLKIT_ERROR)
+            print("\033[90mzainstaluj: %s -m pip install prompt_toolkit\033[0m" % sys.executable)
+            return self._run_plain()
+        if self.plain:
+            return self._run_plain()
+
+        self._session = self._make_session()
+        while True:
+            try:
+                line = self._session.prompt([("class:prompt", "mpagr> ")])
+            except KeyboardInterrupt:
+                continue
+            except EOFError:
+                break
+            self.execute(line)
+        return 0
 
     def _run_plain(self):
         try:

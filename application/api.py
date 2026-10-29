@@ -1,20 +1,34 @@
-"""API HTTP MPAGR: cache sesji, diagnostyka (te same dane co shell), kolejka zadań."""
+"""API + konsola web MPAGR: multi-API-key, sesje cookie, TACACS, logi, bulk terminate."""
 from __future__ import annotations
 
+import io
+import time
+import zipfile
+from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from .auth import AuthManager
 from .mem import Mem
+from .paths import resolve
 from .web import create_web_router
+
+
+# ------------------------------------------------------------------ modele
+class LoginRequest(BaseModel):
+    user: str
+    password: str
 
 
 class CoaRequest(BaseModel):
     login: Optional[str] = None
     ip: Optional[str] = None
-    down: Optional[int] = Field(None, description="download [kbps]")
-    up: Optional[int] = Field(None, description="upload [kbps]")
+    down: Optional[int] = None
+    up: Optional[int] = None
     wait: bool = False
 
 
@@ -32,37 +46,166 @@ class RefreshRequest(BaseModel):
 
 class TerminateRequest(BaseModel):
     field: str = "login"
-    queue: bool = False
     match: str
     router: Optional[str] = None
-    method: str = "radius"          # radius | router
+    method: str = "radius"
     force: bool = False
+    dry_run: Optional[bool] = None
+    queue: bool = False
+
+
+class BulkTerminateRequest(BaseModel):
+    logins: list[str] = Field(default_factory=list)
+    method: str = "radius"
     dry_run: Optional[bool] = None
 
 
+def _log_files(limit_files=10):
+    cfg_dir = resolve("log")
+    files = []
+    try:
+        for path in sorted(Path(cfg_dir).glob("mpagr.log*"), key=lambda p: p.stat().st_mtime,
+                           reverse=True)[:limit_files]:
+            files.append(path)
+    except OSError:
+        pass
+    return files
+
+
+def _parse_time(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip().replace("Z", "")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).timestamp()
+        except ValueError:
+            continue
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _read_logs(start=None, end=None, limit=200000, pattern=None):
+    lines = []
+    start = _parse_time(start)
+    end = _parse_time(end)
+    for path in _log_files():
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if start or end:
+                        try:
+                            stamp = datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+                        except ValueError:
+                            stamp = None
+                        if stamp is not None:
+                            if start and stamp < start:
+                                continue
+                            if end and stamp > end:
+                                continue
+                    if pattern and pattern.lower() not in line.lower():
+                        continue
+                    lines.append(line.rstrip("\n"))
+                    if len(lines) >= limit:
+                        return lines
+        except OSError:
+            continue
+    return lines
+
+
+# ------------------------------------------------------------------ app
 def create_app(app_ctx) -> FastAPI:
     api = FastAPI(title="MPAGR API", version=app_ctx.status()["version"],
-                  description="Sesje PPPoE + diagnostyka AGR MULTIPLAY")
+                  description="Sesje PPPoE + diagnostyka + konsola web (MULTIPLAY)")
     logger = app_ctx.logger
     cache = app_ctx.cache
     diag = app_ctx.diag
+    auth = getattr(app_ctx, "auth", None) or AuthManager(app_ctx.cfg, logger)
+    app_ctx.auth = auth
+    cfg = app_ctx.cfg or {}
+    api_cfg = cfg.get("api", {}) or {}
 
-    def auth(x_api_key: Optional[str] = Header(None, alias="X-API-Key")):
-        token = (app_ctx.cfg.get("api", {}) or {}).get("token")
-        if token and x_api_key != token:
-            raise HTTPException(status_code=401, detail="invalid API key")
+    # -------------------------------------------------------------- auth
+    def principal_of(request: Request, x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+                     authorization: Optional[str] = Header(None)) -> Optional:
+        key = x_api_key
+        if not key and authorization and authorization.lower().startswith("bearer "):
+            key = authorization[7:].strip()
+        if key:
+            found = auth.identify_api_key(key)
+            if found is None:
+                raise HTTPException(status_code=401, detail="invalid API key")
+            return found
+        token = request.cookies.get(auth.sessions.cookie)
+        if token:
+            found = auth.sessions.verify(token)
+            if found is not None:
+                return found
+        if not auth.enabled:
+            return None
+        raise HTTPException(status_code=401, detail="wymagane logowanie lub klucz API")
 
-    # ------------------------------------------------------------------ status
-    @api.get("/health", dependencies=[Depends(auth)])
+    def require(scope):
+        def dependency(principal=Depends(principal_of)):
+            if principal is not None and not principal.allows(scope):
+                raise HTTPException(status_code=403,
+                                    detail="brak uprawnien (%s) dla %s" % (scope, principal.label()))
+            return principal
+        return dependency
+
+    read = Depends(require("read"))
+    write = Depends(require("terminate"))
+
+    # -------------------------------------------------------------- logowanie web
+    @api.post("/ui/login")
+    def ui_login(body: LoginRequest, request: Request, response: Response):
+        remote = request.client.host if request.client else ""
+        principal = auth.authenticate(body.user, body.password, rem_addr=remote, port="web")
+        if principal is None:
+            raise HTTPException(status_code=401, detail="nieprawidlowy login lub haslo")
+        token = auth.sessions.create(principal)
+        response.set_cookie(auth.sessions.cookie, token, httponly=True, samesite="lax",
+                            secure=auth.sessions.secure, max_age=auth.sessions.ttl,
+                            path="/")
+        auth.account_login(principal, "start", rem_addr=remote)
+        logger.display("p1", "web login %s (%s) z %s" % (principal.label(),
+                                                         principal.method, remote), "AUTH")
+        return {"status": "ok", "principal": principal.to_dict(), "token": token}
+
+    @api.post("/ui/logout")
+    def ui_logout(response: Response, principal=Depends(principal_of)):
+        response.delete_cookie(auth.sessions.cookie, path="/")
+        if principal is not None:
+            auth.account_login(principal, "stop")
+        return {"status": "ok"}
+
+    @api.get("/me", dependencies=[read])
+    def me(principal=Depends(principal_of)):
+        return {"principal": principal.to_dict() if principal else None,
+                "auth": auth.health()}
+
+    # -------------------------------------------------------------- status
+    @api.get("/health", dependencies=[read])
     def health():
-        return app_ctx.status()
+        data = app_ctx.status()
+        data["auth"] = auth.health()
+        return data
 
-    @api.get("/routers", dependencies=[Depends(auth)])
+    @api.get("/routers", dependencies=[read])
     def routers():
         return app_ctx.routers.status()
 
-    # ------------------------------------------------------------------ sesje
-    @api.get("/sessions", dependencies=[Depends(auth)])
+    @api.get("/config/routers", dependencies=[read])
+    def config_routers():
+        return {"routers": diag.routers()}
+
+    # -------------------------------------------------------------- sesje
+    @api.get("/sessions", dependencies=[read])
     def sessions(router: Optional[str] = None, login: Optional[str] = None,
                  ip: Optional[str] = None, include_raw: bool = False,
                  limit: int = Query(100, le=5000)):
@@ -83,7 +226,7 @@ def create_app(app_ctx) -> FastAPI:
         return {"count": len(items), "age": cache.age(), "meta": cache.meta(),
                 "sessions": items[:limit]}
 
-    @api.get("/sessions/{ip}", dependencies=[Depends(auth)])
+    @api.get("/sessions/{ip}", dependencies=[read])
     def session(ip: str, include_raw: bool = True):
         result = cache.get(ip)
         if result is None:
@@ -92,125 +235,175 @@ def create_app(app_ctx) -> FastAPI:
             result = {**result, "raw": {}}
         return result
 
-    @api.get("/diff", dependencies=[Depends(auth)])
+    @api.get("/diff", dependencies=[read])
     def last_diff():
         data = app_ctx.state.get_json("last_diff")
         if data is None:
-            raise HTTPException(status_code=404, detail="brak wyniku porównania")
+            raise HTTPException(status_code=404, detail="brak wyniku porownania")
         return data
 
-    @api.get("/actions/{action_id}", dependencies=[Depends(auth)])
-    def action_detail(action_id: str):
-        found = app_ctx.action_log.get(action_id)
-        if found is None:
-            raise HTTPException(status_code=404, detail=f"nie znaleziono akcji {action_id}")
-        found["time"] = __import__("time").strftime("%Y-%m-%d %H:%M:%S",
-                                                    __import__("time").localtime(found.get("ts") or 0))
-        return found
-
-    @api.get("/config/routers", dependencies=[Depends(auth)])
-    def config_routers():
-        return {"routers": diag.routers()}
-
-    @api.get("/actions", dependencies=[Depends(auth)])
+    @api.get("/actions", dependencies=[read])
     def actions(limit: int = 50):
         return {"count": limit, "actions": app_ctx.action_log.last(limit)}
 
-    # ------------------------------------------------------------------ diagnostyka (shell == web == api)
-    @api.get("/diag/stats", dependencies=[Depends(auth)])
+    @api.get("/actions/{action_id}", dependencies=[read])
+    def action_detail(action_id: str):
+        return diag.action(action_id)
+
+    @api.get("/diag/action/{action_id}", dependencies=[read])
+    def diag_action(action_id: str):
+        return diag.action(action_id)
+
+    # -------------------------------------------------------------- diagnostyka
+    @api.get("/diag/stats", dependencies=[read])
     def diag_stats():
         return diag.stats()
 
-    @api.get("/diag/sessions", dependencies=[Depends(auth)])
+    @api.get("/diag/sessions", dependencies=[read])
     def diag_sessions(field: str = "login", match: str = "", router: Optional[str] = None,
-                      limit: int = Query(200, le=5000)):
-        if len(match) < 2 and not match.isdigit():
-            raise HTTPException(status_code=422, detail="fraza za krótka (min. 2 znaki)")
+                      limit: int = Query(500, le=5000)):
+        if 0 < len(match.strip()) < 2:
+            raise HTTPException(status_code=422,
+                                detail="fraza za krotka (min. 2 znaki albo puste = wszystkie)")
         return diag.show(field, match, router, limit=limit)
 
-    @api.get("/diag/client/{ident}", dependencies=[Depends(auth)])
+    @api.get("/diag/client/{ident}", dependencies=[read])
     def diag_client(ident: str, days: Optional[int] = None, include_raw: bool = False,
                     history: Optional[int] = None):
         return diag.client(ident, days=days, include_raw=include_raw, history=history)
 
-    @api.get("/diag/history/{ident}", dependencies=[Depends(auth)])
+    @api.get("/diag/history/{ident}", dependencies=[read])
     def diag_history(ident: str, limit: int = 25):
         return diag.history(ident, limit=limit)
 
-    @api.post("/diag/terminate", dependencies=[Depends(auth)])
-    def diag_terminate(body: TerminateRequest):
-        if body.queue:
-            return _job_response(app_ctx.jobs.submit("terminate", {
-                "field": body.field, "match": body.match, "router": body.router,
-                "method": body.method, "force": body.force,
-                "dry_run": body.dry_run, "reason": "api"}))
-        try:
-            return diag.terminate(body.field, body.match, body.router, method=body.method,
-                                  force=body.force, dry_run=body.dry_run, reason="api")
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc))
+    @api.get("/diag/timeline/{ident}", dependencies=[read])
+    def diag_timeline(ident: str, days: Optional[int] = None):
+        return diag.timeline(ident, days=days)
 
-    # ------------------------------------------------------------------ NAT444
-    @api.get("/nat444", dependencies=[Depends(auth)])
+    # -------------------------------------------------------------- terminate
+    @api.post("/diag/terminate", dependencies=[write])
+    def diag_terminate(body: TerminateRequest, principal=Depends(principal_of)):
+        payload = {"field": body.field, "match": body.match, "router": body.router,
+                   "method": body.method, "force": body.force,
+                   "dry_run": body.dry_run, "reason": "api"}
+        if body.queue:
+            return _job_response(app_ctx.jobs.submit("terminate", payload))
+        result = diag.terminate(body.field, body.match, body.router, method=body.method,
+                                force=body.force, dry_run=body.dry_run, reason="api")
+        if principal is not None:
+            auth.account_command(principal, "terminate",
+                                 "%s=%s %s" % (body.field, body.match, body.method),
+                                 status=result.get("status", "?"))
+        return result
+
+    @api.post("/diag/terminate/bulk", dependencies=[write])
+    def diag_terminate_bulk(body: BulkTerminateRequest, principal=Depends(principal_of)):
+        logins = [str(x).strip() for x in (body.logins or []) if str(x).strip()]
+        if not logins:
+            raise HTTPException(status_code=422, detail="brak loginow")
+        if len(logins) > 500:
+            raise HTTPException(status_code=422, detail="maksymalnie 500 sesji na raz")
+        jobs = []
+        for login in dict.fromkeys(logins):
+            jobs.append(app_ctx.jobs.submit("terminate", {
+                "field": "login", "match": login, "method": "radius",
+                "force": True, "dry_run": body.dry_run, "reason": "bulk-web"}))
+        if principal is not None:
+            auth.account_command(principal, "terminate-bulk", "%s sesji" % len(jobs))
+        return {"status": "queued", "count": len(jobs),
+                "jobs": [j.get("id") for j in jobs if j]}
+
+    # -------------------------------------------------------------- NAT444
+    @api.get("/nat444", dependencies=[read])
     def nat444(ip: str, days: Optional[int] = None, limit: int = Query(200, le=1000),
                active_only: bool = False):
         return diag.nat444(ip, days=days, limit=limit, active_only=active_only)
 
-    # ------------------------------------------------------------------ zadania
-    @api.post("/coa", dependencies=[Depends(auth)])
+    # -------------------------------------------------------------- logi
+    @api.get("/log", dependencies=[read])
+    def log(limit: int = 200):
+        return {"lines": logger.recent(limit)}
+
+    @api.get("/logs/meta", dependencies=[read])
+    def logs_meta():
+        files = []
+        for path in _log_files(20):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            files.append({"name": path.name, "size": stat.st_size,
+                          "modified": time.strftime("%Y-%m-%d %H:%M:%S",
+                                                    time.localtime(stat.st_mtime))})
+        return {"files": files, "dir": str(resolve("log"))}
+
+    @api.get("/logs/download", dependencies=[read])
+    def logs_download(start: Optional[str] = None, end: Optional[str] = None,
+                      pattern: Optional[str] = None, fmt: str = "log",
+                      limit: int = Query(200000, le=1000000)):
+        lines = _read_logs(start, end, limit=limit, pattern=pattern)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        ext = "txt" if str(fmt).lower() in ("txt", "text") else "log"
+        name = "mpagr-%s.%s" % (stamp, ext)
+        header = ["# MPAGR log: %s .. %s (%d linii)%s"
+                  % (start or "-", end or "-", len(lines),
+                     "" if not pattern else " filtr=%s" % pattern)]
+        payload = ("\n".join(header + lines) + "\n").encode("utf-8")
+        return StreamingResponse(io.BytesIO(payload), media_type="text/plain",
+                                 headers={"Content-Disposition":
+                                          'attachment; filename="%s"' % name})
+
+    # -------------------------------------------------------------- zadania
+    @api.post("/coa", dependencies=[write])
     def coa(body: CoaRequest):
         if not body.login and not body.ip:
             raise HTTPException(status_code=422, detail="podaj login albo ip")
         return _job_response(app_ctx.jobs.submit("coa", body.model_dump(), wait=body.wait))
 
-    @api.post("/disconnect", dependencies=[Depends(auth)])
+    @api.post("/disconnect", dependencies=[write])
     def disconnect(body: DisconnectRequest):
         if not body.login and not body.ip:
             raise HTTPException(status_code=422, detail="podaj login albo ip")
-        return _job_response(app_ctx.jobs.submit("disconnect", body.model_dump(), wait=body.wait))
+        return _job_response(app_ctx.jobs.submit("disconnect", body.model_dump(),
+                                                 wait=body.wait))
 
-    @api.post("/poll", dependencies=[Depends(auth)])
+    @api.post("/poll", dependencies=[write])
     def poll(wait: bool = True):
         return _job_response(app_ctx.jobs.submit("poll", {}, wait=wait))
 
-    @api.post("/refresh", dependencies=[Depends(auth)])
+    @api.post("/refresh", dependencies=[write])
     def refresh(body: RefreshRequest):
-        return _job_response(app_ctx.jobs.submit("refresh", body.model_dump(), wait=body.wait))
+        return _job_response(app_ctx.jobs.submit("refresh", body.model_dump(),
+                                                 wait=body.wait))
 
-    @api.get("/jobs", dependencies=[Depends(auth)])
+    @api.get("/jobs", dependencies=[read])
     def jobs(limit: int = 25):
         return {"jobs": app_ctx.jobs.recent(limit)}
 
-    @api.get("/jobs/{job_id}", dependencies=[Depends(auth)])
+    @api.get("/jobs/{job_id}", dependencies=[read])
     def job(job_id: str):
         found = app_ctx.jobs.get(job_id)
         if found is None:
             raise HTTPException(status_code=404, detail="nieznany job_id")
         return found
 
-    # ------------------------------------------------------------------ mem / log
-    @api.get("/mem", dependencies=[Depends(auth)])
+    # -------------------------------------------------------------- mem
+    @api.get("/mem", dependencies=[read])
     def mem():
         return {"mem": Mem.multi, "blocked": Mem.blocked(), "uptime": Mem.uptime()}
 
-    @api.post("/mem/{key}", dependencies=[Depends(auth)])
-    def mem_set(key: str, value: str):
+    @api.post("/mem/{key}", dependencies=[Depends(require("admin"))])
+    def mem_set(key: str, value: str, principal=Depends(principal_of)):
         Mem.set(key, value)
-        logger.display("p1", f"mem set {key}={value}", "API")
+        logger.display("p1", "mem set %s=%s przez %s"
+                       % (key, value, principal.label() if principal else "?"), "API")
         return {"key": key, "value": Mem.get(key), "blocked": Mem.blocked()}
 
-    @api.get("/log", dependencies=[Depends(auth)])
-    def log(limit: int = 200):
-        return {"lines": logger.recent(limit)}
-
-    @api.get("/diag/action/{action_id}", dependencies=[Depends(auth)])
-    def diag_action(action_id: str):
-        return diag.action(action_id)
-
-    # ------------------------------------------------------------------ web console
-    @api.get("/diag/timeline/{ident}", dependencies=[Depends(auth)])
-    def diag_timeline(ident: str, days: Optional[int] = None):
-        return diag.timeline(ident, days=days)
+    @api.exception_handler(Exception)
+    async def unhandled(request: Request, exc: Exception):
+        logger.log("exception", "API %s: %s" % (request.url.path, exc), "API")
+        return JSONResponse(status_code=500, content={"error": str(exc),
+                                                      "path": request.url.path})
 
     api.include_router(create_web_router(app_ctx))
     return api
@@ -218,11 +411,11 @@ def create_app(app_ctx) -> FastAPI:
 
 def _job_response(job: dict):
     if job is None:
-        raise HTTPException(status_code=500, detail="nie udało się utworzyć zadania")
+        raise HTTPException(status_code=500, detail="nie udalo sie utworzyc zadania")
     payload = {"job_id": job.get("id"), "kind": job.get("kind"), "status": job.get("status")}
     if job.get("status") in ("done", "error"):
         payload["result"] = job.get("result") or job.get("error")
     else:
-        payload["poll"] = f"/jobs/{job.get('id')}"
+        payload["poll"] = "/jobs/%s" % job.get("id")
         payload["info"] = "zadanie w kolejce - odpytaj o wynik po job_id"
     return payload

@@ -3,7 +3,6 @@
   "sleep_time": 90,
   "compare_blocked_time": 25,
   "dry_run": false,
-
   "redis": {
     "host": "127.0.0.1",
     "port": 6379,
@@ -13,7 +12,6 @@
     "socket_timeout": 5,
     "restart_cmd": "/etc/init.d/redis-server restart"
   },
-
   "log": {
     "dir": "log",
     "file": "mpagr.log",
@@ -25,21 +23,94 @@
     "keep_recent": 1000,
     "target_width": 14
   },
-
   "api": {
     "enable": true,
     "host": "127.0.0.1",
     "port": 8088,
+    "keys": [
+      {
+        "id": "noc-automat",
+        "key": "${MPAGR_KEY_NOC:-}",
+        "description": "automat NOC (coa+terminate)",
+        "team": "noc",
+        "role": "operator",
+        "enabled": true
+      },
+      {
+        "id": "monitoring",
+        "key": "",
+        "sha256": "${MPAGR_KEY_MON_SHA256:-}",
+        "description": "Grafana/Prometheus (read-only)",
+        "team": "monitoring",
+        "role": "readonly",
+        "enabled": true
+      },
+      {
+        "id": "billing",
+        "key": "${MPAGR_KEY_BILLING:-}",
+        "description": "billing - tylko odczyt",
+        "team": "billing",
+        "role": "readonly",
+        "enabled": true
+      }
+    ],
     "token": "${MPAGR_API_TOKEN:-dupa1234}",
     "tls": {
       "enabled": true,
       "certfile": "/etc/mpagr/tls/cert.pem",
       "keyfile": "/etc/mpagr/tls/key.pem"
-    }
+    },
+    "ui_port": 8443
   },
 
-  "shell": { "history": "~/.mpagr_history", "vi_mode": false, "clear": true, "width": 0 },
+    "auth": {
+    "enabled": true,
+    "mode": "tacacs",
+    "fallback_local": true,
+    "fallback_on_deny": false,
+    "group": "mpagr",
+    "session_ttl": 43200,
+    "cookie": "mpagr_sid",
+    "cookie_secure": false,
+    "local_users": [
+      {
+        "user": "admin",
+        "password_sha256": "aa449ad867115b2c2a2010cbef922ade3aeaf2e7db2721177b94ac03deb1caaf",
+        "role": "admin",
+        "team": "ops",
+        "description": "awaryjny admin lokalny"
+      }
+    ]
+  },
 
+  "tacacs": {
+    "enabled": true,
+    "servers": [
+      { "host": "192.168.100.121", "port": 49, "key": "Huawei@123", "timeout": 5 }
+    ],
+    "encrypt": true,
+    "authen_type": null,
+    "authorization": false,
+    "accounting": true,
+    "service": "shell",
+    "source": "0.0.0.0"
+  },
+
+  "ssh": {
+    "enabled": true,
+    "host": "0.0.0.0",
+    "port": 55200,
+    "host_key": "data/ssh_host_rsa_key",
+    "banner": "MPAGR - MULTIPLAY AGR management",
+    "allow_exec": true,
+    "max_sessions": 10
+  },
+  "shell": {
+    "history": "~/.mpagr_history",
+    "vi_mode": false,
+    "clear": true,
+    "width": 0
+  },
   "router": {
     "AGR34": {
       "host": "192.168.100.34",
@@ -50,13 +121,17 @@
       "timeout": 30,
       "command_timeout": 300,
       "terminate": {
-        "enter": ["system-view", "aaa"],
+        "enter": [
+          "system-view",
+          "aaa"
+        ],
         "command": "cut access-user username {username} all",
-        "leave": ["return"]
+        "leave": [
+          "return"
+        ]
       }
     }
   },
-
   "pppoe": {
     "source": "router",
     "watch_interval": 100,
@@ -64,26 +139,49 @@
     "coa_min_uptime": 0,
     "action_cooldown": 600,
     "actions_via_queue": false,
-
     "orphan_policy": "report",
     "cache_raw": true,
-    "raw_exclude": ["User password", "User account ID"],
-
+    "raw_exclude": [
+      "User password",
+      "User account ID"
+    ],
     "allow_router_terminate": true,
     "terminate_command": "cut access-user username {username}",
-
-    "reconnect_on": ["pppoe_ip6", "pppoe_ip6_dp", "username"],
-    "sources": ["isas", "mms", "wwnet", "test", "deny"],
-    "missing_guard": {"enabled": true, "max_actions": 25, "max_ratio": 0.3},
-    "queues": {"max_per_loop": 100},
-
-     "history": { "enabled": true, "days": 7, "max_samples": 5000, "heartbeat": 300 },
+    "reconnect_on": [
+      "pppoe_ip6",
+      "pppoe_ip6_dp",
+      "username"
+    ],
+    "sources": [
+      "isas",
+      "mms",
+      "wwnet",
+      "test",
+      "deny"
+    ],
+    "missing_guard": {
+      "enabled": true,
+      "max_actions": 25,
+      "max_ratio": 0.3
+    },
+    "queues": {
+      "max_per_loop": 100
+    },
+    "history": {
+      "enabled": true,
+      "days": 7,
+      "max_samples": 5000,
+      "heartbeat": 300
+    },
     "diagnostics": {
-      "nat444_days": 7, "timeline_days": 7, "timeline_fallback_days": 30,
-      "history_limit": 25, "max_targets": 25, "action_limit": 100,
+      "nat444_days": 7,
+      "timeline_days": 7,
+      "timeline_fallback_days": 30,
+      "history_limit": 25,
+      "max_targets": 25,
+      "action_limit": 100,
       "offline_log": "debug"
     },
-
     "accel": {
       "enabled": false,
       "host": "localhost",
@@ -108,14 +206,12 @@
       "unit": "Huawei-AVpair"
     }
   },
-
   "nat444": {
     "database": "radius",
     "table": "nat444log",
     "default_days": 7,
     "max_rows": 500
   },
-
   "mysql": {
     "agry": {
       "driver": "mysql",
@@ -157,7 +253,6 @@
       "connect_timeout": 10
     }
   },
-
   "pgsql": {
     "isas": {
       "driver": "pgsql",

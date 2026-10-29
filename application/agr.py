@@ -12,6 +12,7 @@ from .client import ClientPPPoE
 from .compare import Action, Comparator
 from .config import ConfigLoader
 from .db import DB
+from .auth import AuthManager
 from .diagnostics import Diagnostics
 from .jobs import JobManager
 from .logger import Logger
@@ -33,6 +34,8 @@ class MPAGR:
         self.loader = ConfigLoader(config_path)
         self.cfg = self.loader.getConfig()
         self.logger = Logger(self.cfg)
+        self.auth = AuthManager(self.cfg, self.logger)   # fix_v9
+
         self.logger.display("p0", f"MPAGR {VERSION} start (pid {os.getpid()})", "MAIN")
 
         self.redis_guard = RedisGuard(self.cfg, self.logger)

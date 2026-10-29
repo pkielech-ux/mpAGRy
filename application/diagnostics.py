@@ -80,6 +80,11 @@ def _band_text(value):
         return str(value)
 
 
+def _is_accel(client):
+    """NAT 1:1/1:N dotyczy tylko klientow z accela (NE8000 robi NAT444)."""
+    return str(getattr(client, "src", "") or "").lower() == "accel"
+
+
 def _short(value, limit=90):
     text = "" if value is None else str(value)
     return text if len(text) <= limit else text[: limit - 1] + "\u2026"
@@ -410,7 +415,8 @@ class Diagnostics:
                 ("MAC (calling-station-id)", client.mac),
                 ("NAT444 (aktywne)", client.nat_active() or "-"),
                 ("NAT 1:1/1:N (aktywny ext IP)",
-                 next((n.get("external_ip") for n in client.nat1n if n.get("active")), "-")),
+                 next((n.get("external_ip") for n in client.nat1n
+                       if n.get("active")), "-") if _is_accel(client) else "-"),
             ]))
             result["kv"].append(_kv("Predkosci i ruch", [
                 ("band (router)", client.band_text()),
@@ -442,7 +448,7 @@ class Diagnostics:
             if client.nat444:
                 result["tables"].append(_table("NAT444 (ostatnie %s dni)" % days, NAT444_COLS,
                                                client.nat444, align=NAT444_ALIGN))
-            if client.nat1n:
+            if client.nat1n and _is_accel(client):
                 result["tables"].append(_table("Historia NAT 1:N (AGRyPrzeladowanie)",
                                                NAT1N_COLS, client.nat1n))
             if firewall:

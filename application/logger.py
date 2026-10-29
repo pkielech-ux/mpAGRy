@@ -1,8 +1,8 @@
-"""Logger MPAGR - zachowuje stary interfejs AGRy: display()/log().
+"""Logger MPAGR - zachowuje interfejs AGRy: display()/log(), plus przechwytywanie
+strumienia dla konsoli SSH (_console / _write / attach_console).
 
     Log.display("p2", "OK compare LOW Level", None, "green")
-    Log.display("1v", "Deep Diff", "PPPoE Watch")
-    Log.display("p2", messages="ok...", color="red")      # stary wariant keyword
+    Log.display("p2", messages="ok...", color="red")
     Log.log("exception", "opis", "TARGET")
 """
 from __future__ import annotations
@@ -25,7 +25,6 @@ COLORS = {
     "orange": "\033[38;5;208m",
 }
 
-# kod -> (prefix, domyślny kolor, tylko gdy verbose)
 LEVELS = {
     "0":  ("OK  ", "green",   False),
     "1":  ("->  ", "white",   False),
@@ -49,7 +48,7 @@ LEVELS = {
 
 
 class Logger:
-    """Singleton - stare kod woła Logger() w każdym module i oczekuje jednego loggera."""
+    """Singleton - stary kod tworzy Logger() w kazdym module i oczekuje jednego."""
 
     _instance = None
     _instance_lock = threading.Lock()
@@ -79,14 +78,40 @@ class Logger:
         self._redis_key = None
         self._file_logger = None
         self.log_file = None
+        self._console = sys.stdout                      # v8: cel dla konsoli SSH
         self._setup_file(None)
         self.configure(config)
+
+    # ------------------------------------------------------------------ strumien
+    def attach_console(self, stream):
+        """Przekierowanie konsoli (SSH) - pamietaj o detach_console()."""
+        self._console = stream or sys.stdout
+        return self._console
+
+    def detach_console(self):
+        self._console = sys.stdout
+        return self._console
+
+    def _write(self, text):
+        stream = getattr(self, "_console", None) or sys.stdout
+        try:
+            stream.write(text)
+            stream.flush()
+        except (AttributeError, ValueError, OSError):
+            try:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+            except (AttributeError, ValueError, OSError):
+                pass
 
     # ------------------------------------------------------------------ setup
     def _setup_file(self, cfg):
         cfg = cfg or {}
         log_dir = resolve(cfg.get("dir", "log"))
-        log_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         log_file = Path(str(cfg.get("file", "mpagr.log")))
         if not log_file.is_absolute():
             log_file = log_dir / log_file
@@ -96,17 +121,18 @@ class Logger:
         logger.propagate = False
         for handler in list(logger.handlers):
             logger.removeHandler(handler)
-        handler = RotatingFileHandler(
-            log_file,
-            maxBytes=int(cfg.get("max_bytes", 10 * 1024 * 1024)),
-            backupCount=int(cfg.get("backups", 5)),
-            encoding="utf-8",
-        )
-        handler.setFormatter(logging.Formatter(
-            "%(asctime)s %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-        logger.addHandler(handler)
-        self._file_logger = logger
-        self.log_file = log_file
+        try:
+            handler = RotatingFileHandler(
+                log_file, maxBytes=int(cfg.get("max_bytes", 10 * 1024 * 1024)),
+                backupCount=int(cfg.get("backups", 5)), encoding="utf-8")
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+            logger.addHandler(handler)
+            self._file_logger = logger
+            self.log_file = log_file
+        except OSError:
+            self._file_logger = None
+            self.log_file = None
 
     def configure(self, config):
         if isinstance(config, dict):
@@ -136,14 +162,14 @@ class Logger:
             target = kwargs.get("target")
 
         level = str(level).lower().strip() if level is not None else "i"
-        prefix, default_color, only_verbose = LEVELS.get(level, (f"[{level}] ", None, False))
+        prefix, default_color, only_verbose = LEVELS.get(level, ("[%s] " % level, None, False))
         if only_verbose and not self.verbose:
             return None
 
         text = str(message)
-        head = f"{time.strftime('%H:%M:%S')} {prefix}"
+        head = "%s %s" % (time.strftime("%H:%M:%S"), prefix)
         if target:
-            head += f"{str(target)[:self.target_width]:<{self.target_width}} "
+            head += "%-*s " % (self.target_width, str(target)[:self.target_width])
         line = head + text
 
         with self._lock:
@@ -151,13 +177,12 @@ class Logger:
             if self.console:
                 if self.colors:
                     code = COLORS.get(color or default_color or "")
-                    sys.stdout.write(f"{code}{line}{RESET}\n" if code else line + "\n")
+                    self._write("%s%s%s\n" % (code, line, RESET) if code else line + "\n")
                 else:
-                    sys.stdout.write(line + "\n")
-                sys.stdout.flush()
+                    self._write(line + "\n")
             if self._file_logger:
                 self._file_logger.log(self._py_level(level),
-                                      f"[{target}] {text}" if target else text)
+                                      "[%s] %s" % (target, text) if target else text)
             if self.redis is not None and self._redis_key:
                 try:
                     self.redis.lpush(self._redis_key, line)
@@ -171,9 +196,9 @@ class Logger:
         if kind in ("exception", "error", "err"):
             tb = traceback.format_exc()
             if tb and "NoneType: None" not in tb:
-                message = f"{message} | {tb.strip().splitlines()[-1]}"
+                message = "%s | %s" % (message, tb.strip().splitlines()[-1])
                 if self._file_logger:
-                    self._file_logger.error(f"[{target}] {message}\n{tb}")
+                    self._file_logger.error("[%s] %s\n%s" % (target, message, tb))
             self.display("x1", message, target)
         elif kind in ("warn", "warning"):
             self.display("e1", message, target)
@@ -200,9 +225,9 @@ class Logger:
 
     @staticmethod
     def _py_level(level: str) -> int:
-        if level in ("x1", "err", "e2") or level.startswith("e"):
+        if level in ("x1", "err", "e2"):
             return logging.ERROR
-        if level in ("e1",):
+        if level in ("e1", "e3"):
             return logging.WARNING
         if level.endswith("v"):
             return logging.DEBUG
@@ -210,7 +235,7 @@ class Logger:
 
     @classmethod
     def _reset(cls):
-        """Tylko do testów."""
+        """Tylko do testow."""
         cls._instance = None
 
 
