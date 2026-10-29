@@ -32,6 +32,7 @@ class ActionExecutor:
     def execute(self, action: Action, force: bool = False) -> dict:
         started = time.time()
         record = action.to_dict()
+        record["login"] = action.username  # <- dla shell / web / API
 
         if self.dry_run and not force:
             record.update(status="skipped", reason="dry_run")

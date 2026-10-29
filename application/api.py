@@ -32,6 +32,7 @@ class RefreshRequest(BaseModel):
 
 class TerminateRequest(BaseModel):
     field: str = "login"
+    queue: bool = False
     match: str
     router: Optional[str] = None
     method: str = "radius"          # radius | router
@@ -138,6 +139,11 @@ def create_app(app_ctx) -> FastAPI:
 
     @api.post("/diag/terminate", dependencies=[Depends(auth)])
     def diag_terminate(body: TerminateRequest):
+        if body.queue:
+            return _job_response(app_ctx.jobs.submit("terminate", {
+                "field": body.field, "match": body.match, "router": body.router,
+                "method": body.method, "force": body.force,
+                "dry_run": body.dry_run, "reason": "api"}))
         try:
             return diag.terminate(body.field, body.match, body.router, method=body.method,
                                   force=body.force, dry_run=body.dry_run, reason="api")
@@ -196,6 +202,10 @@ def create_app(app_ctx) -> FastAPI:
     @api.get("/log", dependencies=[Depends(auth)])
     def log(limit: int = 200):
         return {"lines": logger.recent(limit)}
+
+    @api.get("/diag/action/{action_id}", dependencies=[Depends(auth)])
+    def diag_action(action_id: str):
+        return diag.action(action_id)
 
     # ------------------------------------------------------------------ web console
     @api.get("/diag/timeline/{ident}", dependencies=[Depends(auth)])

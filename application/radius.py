@@ -121,9 +121,20 @@ class RadiusControl:
                                 f"{kind} {username} nas={nas} code={reply.code}", "RADIUS")
             return result
         except Exception as exc:
-            self.logger.display("e2", f"{kind} {username}@{nas}: {exc}", "RADIUS")
-            return {"status": "error", "error": str(exc), "nas": nas,
+            detail = self._exc_text(exc)
+            self.logger.display("e2", f"{kind} {username}@{nas}: {detail}", "RADIUS")
+            return {"status": "error", "error": detail, "nas": nas,
                     "session_id": session_id, "username": username, "kind": kind}
+    @staticmethod
+    def _exc_text(exc):
+        """pyrad.Timeout ma puste str() - zawsze zwroc czytelny opis."""
+        text = str(exc).strip()
+        name = type(exc).__name__
+        if text:
+            return f"{name}: {text}"
+        if "timeout" in name.lower():
+            return "timeout: brak odpowiedzi NAS (CoA/Disconnect UDP 3799)"
+        return name or "nieznany blad RADIUS"
 
     def coa(self, username, down, up, nas=None, session_id=None, router=None):
         from pyrad import packet as pkt

@@ -12,6 +12,35 @@ from __future__ import annotations
 import threading
 
 from .client import ClientPPPoE
+
+# --- fix_v6: formatowanie dla DB.pppoe_history ---
+try:
+    from .client import human_duration, human_bytes
+except Exception:  # pragma: no cover
+    def human_duration(seconds):
+        try:
+            seconds = int(seconds)
+        except (TypeError, ValueError):
+            return None
+        days, rest = divmod(abs(seconds), 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes, secs = divmod(rest, 60)
+        if days:
+            return "%dd %02d:%02d:%02d" % (days, hours, minutes, secs)
+        return "%02d:%02d:%02d" % (hours, minutes, secs)
+
+    def human_bytes(value):
+        try:
+            value = float(value or 0)
+        except (TypeError, ValueError):
+            return "0 B"
+        for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+            if abs(value) < 1024.0:
+                return "%.1f %s" % (value, unit)
+            value /= 1024.0
+        return "%.1f PiB" % value
+# --- end fix_v6 ---
+
 from .logger import Logger
 from datetime import datetime, timedelta
 

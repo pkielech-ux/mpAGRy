@@ -1,7 +1,7 @@
-"""Diagnostyka MPAGR — jedno źródło dla shell / web / API.
+"""Diagnostyka MPAGR - jedno zrodlo danych dla shell / web / API.
 
-Kontrakt: {"title","kv":[{"title","items"}],"tables":[{"title","columns","rows",
-"align","footer","note"}],"notes":[...],"error","count","results"}
+Kontrakt: title, kv[{title,items}], tables[{title,columns,rows,align,footer,note}],
+notes[], error, count, show_count, results, summary.
 """
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ from .logger import Logger
 SHOW_FIELDS = {
     "ip": "pppoe_ip", "login": "username", "username": "username",
     "client": "client_id", "client_id": "client_id", "ip6": "pppoe_ip6",
-    "ip6dp": "pppoe_ip6_dp", "pd": "pppoe_ip6_dp", "if": "iface",
+    "ip6dp": "pppoe_ip6_dp", "pd": "pppoe_ip6_dp", "if": "iface", "iface": "iface",
     "mac": "mac", "router": "router", "band": "band", "state": "state",
+    "desc": "description",
 }
 
 RADACCT_COLS = ["start", "stop", "ip", "session_id", "cause", "duration", "rx", "tx", "nas"]
@@ -27,12 +28,15 @@ FW_COLS = ["id", "action", "proto", "src_ip", "sport", "dst_ip", "dport"]
 FW_ALIGN = {"id": "r", "sport": "r", "dport": "r"}
 ACTION_COLS = ["time", "id", "kind", "login", "ip", "method", "status", "ms", "nas", "error"]
 ACTION_ALIGN = {"ms": "r"}
+SESS_COLS = ["login", "ip", "ip6 /64", "ip6 PD", "user-group", "iface", "band", "uptime",
+             "router", "client_id", "state"]
+LONG_FIELDS = {"output", "raw", "steps"}
 
 
 def _table(title, columns, rows, align=None, footer=None, note=None):
     out = []
     for row in rows or []:
-        out.append([row.get(col) for col in columns] if isinstance(row, dict) else list(row))
+        out.append([row.get(c) for c in columns] if isinstance(row, dict) else list(row))
     block = {"title": title, "columns": list(columns), "rows": out}
     if align:
         block["align"] = align
@@ -48,7 +52,59 @@ def _kv(title, items):
 
 
 def _iso(ts):
-    return datetime.fromtimestamp(float(ts)).isoformat(timespec="seconds") if ts else None
+    try:
+        return datetime.fromtimestamp(float(ts)).isoformat(timespec="seconds") if ts else None
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _ts(value):
+    if not value:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _band_text(value):
+    """'100000/50000' -> '100000/50000 kbps' (wartosci zawsze w kbps)."""
+    if not value:
+        return "-"
+    try:
+        down, up = str(value).split("/")[:2]
+        return "%s/%s kbps" % (int(float(down)), int(float(up)))
+    except (ValueError, AttributeError):
+        return str(value)
+
+
+def _short(value, limit=90):
+    text = "" if value is None else str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+def _action_login(item):
+    """login bywa zapisany jako 'username' (Action) albo 'login' (API)."""
+    for key in ("login", "username", "user"):
+        value = (item or {}).get(key)
+        if value:
+            return value
+    return ""
+
+
+def _action_error(item):
+    item = item or {}
+    for key in ("error", "exception", "detail"):
+        value = item.get(key)
+        if value:
+            return value
+    status = str(item.get("status") or "")
+    if status in ("error", "blocked", "not_found", "timeout", "skipped"):
+        reason = item.get("reason")
+        return "status=%s%s" % (status, " (%s)" % reason if reason else " (brak opisu)")
+    return ""
 
 
 class Diagnostics:
@@ -62,13 +118,14 @@ class Diagnostics:
         self.history_limit = int(cfg.get("history_limit", 25))
         self.max_targets = int(cfg.get("max_targets", 25))
         self.action_limit = int(cfg.get("action_limit", 100))
+        self.last_radacct_error = None
 
-    # ------------------------------------------------------------------ bazowe
+    # ------------------------------------------------------------ infrastruktura
     def _sessions(self):
         try:
-            return self.ctx.cache.all()
+            return self.ctx.cache.all() or {}
         except Exception as exc:
-            self.logger.log("exception", f"cache: {exc}", "DIAG")
+            self.logger.log("exception", "cache: %s" % exc, "DIAG")
             return {}
 
     @staticmethod
@@ -79,10 +136,12 @@ class Diagnostics:
         out = []
         try:
             for info in self.ctx.routers.status():
-                out.append({"name": info["name"], "host": info["host"], "port": info["port"],
-                            "alive": info["alive"]})
-        except Exception:
-            pass
+                out.append({"name": info["name"], "host": info["host"],
+                            "port": info["port"], "alive": info["alive"],
+                            "last_ok": info.get("last_ok"),
+                            "last_error": info.get("last_error")})
+        except Exception as exc:
+            self.logger.log("exception", "routers: %s" % exc, "DIAG")
         return out
 
     def router_name(self, value):
@@ -91,15 +150,51 @@ class Diagnostics:
             return None
         needle = str(value).strip().lower()
         for item in self.routers():
-            candidates = {item["name"].lower(), str(item["host"]).lower(),
-                          f"{item['host']}:{item['port']}".lower()}
-            if needle in candidates:
+            names = {item["name"].lower(), str(item["host"]).lower(),
+                     ("%s:%s" % (item["host"], item["port"])).lower()}
+            if needle in names:
                 return item["name"]
         return None
 
+    def _call(self, method, *args, **kwargs):
+        fn = getattr(self.ctx.db, method, None)
+        if fn is None:
+            return None
+        try:
+            return fn(*args, **kwargs)
+        except TypeError:
+            try:
+                return fn(*args)
+            except Exception as exc:
+                self.logger.log("exception", "%s: %s" % (method, exc), "DIAG")
+                return None
+        except Exception as exc:
+            self.logger.log("exception", "%s: %s" % (method, exc), "DIAG")
+            return None
+
+    def _cache_age(self):
+        try:
+            return self.ctx.cache.age()
+        except Exception:
+            return "?"
+
+    def _jobs_size(self):
+        try:
+            return self.ctx.jobs.size()
+        except Exception:
+            return "?"
+
+    def _ppp_attr(self, attr):
+        return getattr(getattr(self.ctx, "ppp", None), attr, None)
+
+    def _version(self):
+        try:
+            return self.ctx.status().get("version")
+        except Exception:
+            return "?"
+
     # ------------------------------------------------------------ wyszukiwanie
     def _match(self, field="login", match="", router=None):
-        """Filtr sesji z cache: pole z SHOW_FIELDS (lub 'all'), fraza, router."""
         key = str(field or "login").strip().lower()
         if key in ("all", "*", "", "any"):
             attr = None
@@ -113,12 +208,11 @@ class Diagnostics:
         router_needle = str(router_name).lower() if router_name else None
 
         found = []
-        for _code, session in self._sessions().items():
+        for session in self._sessions().values():
             if not isinstance(session, dict):
                 continue
-            if router_needle:
-                if str(session.get("router") or "").lower() != router_needle:
-                    continue
+            if router_needle and str(session.get("router") or "").lower() != router_needle:
+                continue
             if attr is None and not needle:
                 found.append(session)
                 continue
@@ -129,12 +223,10 @@ class Diagnostics:
             haystack = " ".join("" if v is None else str(v) for v in values).lower()
             if not needle or needle in haystack:
                 found.append(session)
-
         found.sort(key=lambda s: str(s.get("pppoe_ip") or ""))
         return found
 
     def _match_ident(self, ident):
-        """IP -> dokladnie ta sesja; login -> wszystkie sesje tego loginu."""
         ident = str(ident or "").strip()
         if not ident:
             return []
@@ -145,25 +237,29 @@ class Diagnostics:
         return [s for s in self._match("login", ident)
                 if str(s.get("username") or "").lower() == ident.lower()]
 
-    def _radacct(self, ident, days=None, limit=None, active_only=False, **kwargs):
+    def _radacct(self, ident, days=None, limit=None, active_only=False):
+        """Historia z radacct; blad trafia do self.last_radacct_error (widoczny w notes)."""
+        self.last_radacct_error = None
+        days = int(days or self.nat444_days)
+        limit = int(limit or self.history_limit)
         try:
-            return self.ctx.db.pppoe_history(ident=ident, days=days or self.nat444_days,
-                                             limit=limit or self.history_limit,
-                                             active_only=active_only, **kwargs)
+            return self.ctx.db.pppoe_history(ident=ident, days=days, limit=limit,
+                                             active_only=active_only) or []
         except TypeError:
-            # zabezpieczenie: stara sygnatura w db.py
             try:
-                return self.ctx.db.pppoe_history(ident, limit=limit or self.history_limit)
+                return self.ctx.db.pppoe_history(ident, limit=limit) or []
             except Exception as exc:
-                self.logger.log("exception", f"radacct: {exc}", "DIAG")
-                return []
+                self.last_radacct_error = "%s: %s" % (type(exc).__name__, exc)
         except Exception as exc:
-            self.logger.log("exception", f"radacct: {exc}", "DIAG")
+            self.last_radacct_error = "%s: %s" % (type(exc).__name__, exc)
+        if self.last_radacct_error:
+            self.logger.log("exception", "radacct: %s" % self.last_radacct_error, "DIAG")
             return []
+        return []
 
-    # ------------------------------------------------------------------ pppoe stats
+    # ------------------------------------------------------------ pppoe stats
     def stats(self):
-        clients = [self._to_client(s) for s in self._sessions().values()]
+        clients = [self._to_client(s) for s in self._sessions().values() if isinstance(s, dict)]
         per_router = {}
         for client in clients:
             per_router[client.router or "?"] = per_router.get(client.router or "?", 0) + 1
@@ -172,287 +268,306 @@ class Diagnostics:
         for info in self.routers():
             count = per_router.get(info["name"], 0)
             total += count
-            detail = None
-            for status in (self.ctx.routers.status() if self.ctx.routers else []):
-                if status["name"] == info["name"]:
-                    detail = status
-            router_rows.append([info["name"], f"{info['host']}:{info['port']}",
-                                "UP" if info["alive"] else "DOWN", count,
-                                time.strftime("%H:%M:%S", time.localtime(detail["last_ok"]))
-                                if detail and detail.get("last_ok") else "-",
-                                (detail or {}).get("last_error") or ""])
+            router_rows.append([
+                info["name"], "%s:%s" % (info["host"], info["port"]),
+                "UP" if info["alive"] else "DOWN", count,
+                time.strftime("%H:%M:%S", time.localtime(info["last_ok"]))
+                if info.get("last_ok") else "-",
+                _short(info.get("last_error") or "", 60)])
 
         buckets = {"< 5 min": 0, "< 1 h": 0, "< 1 d": 0, ">= 1 d": 0, "brak": 0}
+        bands, states = {}, {}
         for client in clients:
-            u = client.uptime
-            if u is None:
+            uptime = client.uptime
+            if uptime is None:
                 buckets["brak"] += 1
-            elif u < 300:
+            elif uptime < 300:
                 buckets["< 5 min"] += 1
-            elif u < 3600:
+            elif uptime < 3600:
                 buckets["< 1 h"] += 1
-            elif u < 86400:
+            elif uptime < 86400:
                 buckets["< 1 d"] += 1
             else:
                 buckets[">= 1 d"] += 1
-
-        top_rx = sorted(clients, key=lambda c: c.rx_bytes or 0, reverse=True)[:10]
-        top_tx = sorted(clients, key=lambda c: c.tx_bytes or 0, reverse=True)[:10]
-        bands, states = {}, {}
-        for client in clients:
             bands[client.band or "brak"] = bands.get(client.band or "brak", 0) + 1
             states[client.state or "?"] = states.get(client.state or "?", 0) + 1
 
+        top_rx = sorted(clients, key=lambda c: c.rx_bytes or 0, reverse=True)[:10]
+        top_tx = sorted(clients, key=lambda c: c.tx_bytes or 0, reverse=True)[:10]
         actions = self.actions(15)
-        action_rows = [[a.get("time"), a.get("id"), a.get("kind"), a.get("login"),
-                        a.get("ip"), a.get("method"), a.get("status"),
-                        a.get("duration_ms"), a.get("nas"),
-                        a.get("error") or a.get("reason") or ""] for a in actions]
+        action_rows = [[a.get("time"), a.get("id"), a.get("kind"), _action_login(a), a.get("ip"),
+                        a.get("method") or "-", a.get("status"), a.get("duration_ms"),
+                        a.get("nas"), _short(_action_error(a), 60)] for a in actions]
 
         rx_total = sum(c.rx_bytes or 0 for c in clients)
         tx_total = sum(c.tx_bytes or 0 for c in clients)
+        ppp_cfg = (getattr(self.ctx, "cfg", {}) or {}).get("pppoe") or {}
 
         return {
             "title": "pppoe stats",
             "kv": [_kv("Podsumowanie", [
                 ("sesje w cache", len(clients)),
-                ("wiek cache [s]", self.ctx.cache.age()),
-                ("per router", ", ".join(f"{k}={v}" for k, v in sorted(per_router.items())) or "-"),
-                ("w stanach", ", ".join(f"{k}={v}" for k, v in sorted(states.items())) or "-"),
+                ("wiek cache [s]", self._cache_age()),
+                ("per router", ", ".join("%s=%s" % (k, v) for k, v in sorted(per_router.items())) or "-"),
+                ("w stanach", ", ".join("%s=%s" % (k, v) for k, v in sorted(states.items())) or "-"),
                 ("z IPv6 ND", sum(1 for c in clients if c.pppoe_ip6)),
                 ("z IPv6 PD", sum(1 for c in clients if c.pppoe_ip6_dp)),
                 ("zablokowani", sum(1 for c in clients if c.started is False)),
-                ("ruch RX / TX", f"{human_bytes(rx_total)} / {human_bytes(tx_total)}"),
-                ("ostatni cykl", self.ctx.ppp.last_summary or "-"),
-                ("last_poll", time.strftime("%Y-%m-%d %H:%M:%S",
-                                            time.localtime(self.ctx.ppp.last_poll))
-                 if self.ctx.ppp.last_poll else "-"),
-                ("błąd ostatni", self.ctx.ppp.last_error or "-"),
-                ("kolejka jobs", self.ctx.jobs.size()),
-                ("orphan_policy", (self.ctx.cfg.get("pppoe") or {}).get("orphan_policy", "report")),
-                ("dry_run", self.ctx.cfg.get("dry_run")),
+                ("ruch RX / TX", "%s / %s" % (human_bytes(rx_total), human_bytes(tx_total))),
+                ("ostatni cykl", self._ppp_attr("last_summary") or "-"),
+                ("blad ostatni", self._ppp_attr("last_error") or "-"),
+                ("kolejka jobs", self._jobs_size()),
+                ("orphan_policy", ppp_cfg.get("orphan_policy", "report")),
+                ("dry_run", (getattr(self.ctx, "cfg", {}) or {}).get("dry_run")),
+                ("wersja", self._version()),
             ])],
             "tables": [
-                _table("Routery", ["router", "adres", "stan", "sesje", "last_ok", "błąd"],
+                _table("Routery", ["router", "adres", "stan", "sesje", "last_ok", "blad"],
                        router_rows, align={"sesje": "r"},
                        footer=["SUM", "", "", total, "", ""]),
-                _table("Uptime sesji", ["bucket", "sesje"], [[k, v] for k, v in buckets.items()],
-                       align={"sesje": "r"}),
+                _table("Uptime sesji", ["bucket", "sesje"],
+                       [[k, v] for k, v in buckets.items()], align={"sesje": "r"}),
                 _table("Top 10 RX", ["login", "ip", "rx", "tx"],
                        [[c.username, c.pppoe_ip, human_bytes(c.rx_bytes), human_bytes(c.tx_bytes)]
                         for c in top_rx], align={"rx": "r", "tx": "r"}),
                 _table("Top 10 TX", ["login", "ip", "tx", "rx"],
                        [[c.username, c.pppoe_ip, human_bytes(c.tx_bytes), human_bytes(c.rx_bytes)]
                         for c in top_tx], align={"rx": "r", "tx": "r"}),
-                _table("Prędkości (down/up)", ["band", "sesje"],
+                _table("Predkosci (down/up)", ["band", "sesje"],
                        [[k, v] for k, v in sorted(bands.items(), key=lambda x: -x[1])[:12]],
                        align={"sesje": "r"}),
                 _table("Ostatnie akcje", ACTION_COLS, action_rows, align=ACTION_ALIGN,
-                       note="szczegóły: 'action <id>' w shellu lub /actions/<id> w API"),
+                       note="szczegoly: 'action <id>' / GET /diag/action/<id>"),
             ],
         }
 
-    # ------------------------------------------------------------------ pppoe show
+    # ------------------------------------------------------------ pppoe show
     def show(self, field="login", match="", router=None, limit=200):
-        router_name = self.router_name(router) or router
-        sessions = self._match(field, match, router_name)[: int(limit)]
+        router_name = self.router_name(router)
+        sessions = self._match(field, match, router_name or router)[: int(limit)]
         rows = [[s.get("username"), s.get("pppoe_ip"), s.get("pppoe_ip6") or "-",
-                 s.get("pppoe_ip6_dp") or "-", s.get("iface") or "-", s.get("band") or "-",
+                 s.get("pppoe_ip6_dp") or "-", s.get("user_group") or "-",
+                 s.get("iface") or "-", s.get("band") or "-",
                  human_duration(s.get("uptime")), s.get("router") or "-",
                  s.get("client_id") or "-", s.get("state") or "-"] for s in sessions]
-        table = _table(f"pppoe show {field} '{match}'" +
-                       (f" router={router_name}" if router_name else ""),
-                       ["login", "ip", "ip6 /64", "ip6 PD", "iface", "band", "uptime",
-                        "router", "client_id", "state"], rows,
-                       align={"band": "c", "uptime": "r"})
-        result = {"title": "pppoe show", "count": len(sessions), "kv": [],
-                  "tables": [table], "rows": sessions, "show_count": True}
+        result = {"title": "pppoe show", "count": len(sessions), "kv": [], "show_count": True,
+                  "rows": sessions,
+                  "tables": [_table("pppoe show %s '%s'%s" % (field, match,
+                                                             " router=%s" % router_name
+                                                             if router_name else ""),
+                                    SESS_COLS, rows, align={"band": "c", "uptime": "r"})]}
         if router and not router_name:
-            result["notes"] = [f"nieznany router '{router}' — szukam we wszystkich "
-                               f"(dozwolone: {', '.join(r['name'] for r in self.routers())})"]
+            result["notes"] = ["nieznany router '%s' - szukam we wszystkich (%s)"
+                               % (router, ", ".join(r["name"] for r in self.routers()) or "brak")]
         return result
 
-    # ------------------------------------------------------------------ client show
+    # ------------------------------------------------------------ client show
     def client(self, ident, days=None, include_raw=False, history=None):
         days = int(days or self.nat444_days)
-        history = int(history or self.history_limit)
-        result = {"title": f"client show {ident}", "ident": str(ident), "days": days,
+        limit = int(history or self.history_limit)
+        result = {"title": "client show %s" % ident, "ident": str(ident), "days": days,
                   "found": False, "kv": [], "tables": [], "notes": []}
         sessions = self._match_ident(ident)
 
         if not sessions:
-            hist = self._radacct(ident, days=days, limit=history)
-            result["notes"].append(f"brak aktywnej sesji w cache dla {ident} (offline?)")
+            hist = self._radacct(ident, days=days, limit=limit)
+            result["notes"].append("brak aktywnej sesji w cache dla %s (offline?)" % ident)
+            if self.last_radacct_error:
+                result["notes"].append("radacct: %s" % self.last_radacct_error)
             if hist:
-                result["tables"].append(_table(f"radacct ({days} dni)", RADACCT_COLS, hist,
-                                              align=RADACCT_ALIGN))
+                result["tables"].append(_table("radacct (%s dni)" % days, RADACCT_COLS, hist,
+                                               align=RADACCT_ALIGN))
             return result
 
         result["found"] = True
         for session in sessions:
             client = self._to_client(session)
-            try:
-                client.nat444 = self.ctx.db.nat444_by_ip(client.pppoe_ip, days=days)
-            except Exception as exc:
-                self.logger.log("exception", f"nat444: {exc}", "DIAG")
-            try:
-                client.nat1n = self.ctx.db.nat1n_actual(client.pppoe_ip)
-            except Exception as exc:
-                self.logger.log("exception", f"nat1n: {exc}", "DIAG")
-            try:
-                firewall = self.ctx.db.fw_forward_list(client.pppoe_ip)
-            except Exception as exc:
-                self.logger.log("exception", f"firewall: {exc}", "DIAG")
-                firewall = []
-
+            client.nat444 = self._call("nat444_by_ip", client.pppoe_ip, days=days) or []
+            client.nat1n = self._call("nat1n_actual", client.pppoe_ip) or []
+            firewall = self._call("fw_forward_list", client.pppoe_ip) or []
             customer = (client.db or {}).get("customer")
             if customer is None:
-                try:
-                    cid = client.client_id or self.ctx.db.client_id_by_username(client.username)
-                    customer = self.ctx.db.client_info(cid) if cid else None
-                except Exception as exc:
-                    self.logger.log("exception", f"client_info: {exc}", "DIAG")
-                    customer = None
-
-            hist = self._radacct(client.username, days=days, limit=history)
+                cid = client.client_id or self._call("client_id_by_username", client.username)
+                customer = self._call("client_info", cid) if cid else None
+            hist = self._radacct(client.username, days=days, limit=limit)
+            if self.last_radacct_error:
+                result["notes"].append("radacct: %s" % self.last_radacct_error)
             down, up = client.band_pair()
 
-            result["kv"].append(_kv(f"Sesja: {client.username}", [
-                ("login", client.username), ("client_id", client.client_id),
+            result["kv"].append(_kv("Sesja: %s" % client.username, [
+                ("login", client.username),
+                ("User-Group", client.user_group or "-"),
+                ("client_id", client.client_id),
                 ("ip (framed)", client.pppoe_ip), ("MAC", client.mac),
                 ("interfejs", client.iface), ("router", client.router),
                 ("stan", client.state), ("started", client.started),
-                ("uptime", client.uptime_human()), ("połączony od", client.connected_at()),
-                ("pobrano z routera", time.strftime("%Y-%m-%d %H:%M:%S",
-                                                    time.localtime(client.collected_at))
-                 if client.collected_at else "-"),
+                ("uptime", client.uptime_human()), ("polaczony od", client.connected_at()),
             ]))
             result["kv"].append(_kv("Adresy", [
-                ("IPv4", client.pppoe_ip), ("IPv6 ND /64", client.pppoe_ip6 or "-"),
-                ("IPv6 PD", client.pppoe_ip6_dp or "-"), ("MAC (calling-station-id)", client.mac),
+                ("IPv4", client.pppoe_ip),
+                ("IPv6 ND /64", client.pppoe_ip6 or "-"),
+                ("IPv6 PD", client.pppoe_ip6_dp or "-"),
+                ("MAC (calling-station-id)", client.mac),
                 ("NAT444 (aktywne)", client.nat_active() or "-"),
                 ("NAT 1:1/1:N (aktywny ext IP)",
-                 next((n["external_ip"] for n in client.nat1n if n.get("active")), "-")),
+                 next((n.get("external_ip") for n in client.nat1n if n.get("active")), "-")),
             ]))
-            result["kv"].append(_kv("Prędkości i ruch", [
-                ("band (router)", client.band), ("band (baza)", (client.db or {}).get("band")),
-                ("down / up [kbps]", f"{down} / {up}"),
-                ("RX / TX", f"{human_bytes(client.rx_bytes)} / {human_bytes(client.tx_bytes)}"),
-                ("pakiety RX / TX", f"{client.rx_pkts} / {client.tx_pkts}"),
+            result["kv"].append(_kv("Predkosci i ruch", [
+                ("band (router)", client.band_text()),
+                ("band (baza)", _band_text((client.db or {}).get("band"))),
+                ("band (real)", client.rate_text()),
+                ("band (real) ipv4", client.rate_text("ipv4")),
+                ("band (real) ipv6", client.rate_text("ipv6")),
+                ("RX / TX", "%s / %s" % (human_bytes(client.rx_bytes), human_bytes(client.tx_bytes))),
+                ("pakiety RX / TX", "%s / %s" % (client.rx_pkts, client.tx_pkts)),
             ]))
+            if client.time_limit is not None or client.time_remain is not None:
+                result["kv"].append(_kv("Limit czasu sesji", [
+                    ("Session time limit", client.time_limit_text()),
+                    ("pozostalo", client.time_remain_text()),
+                    ("wykorzystano", client.time_used_text()),
+                    ("State", client.state or "-"),
+                ]))
             if customer:
                 result["kv"].append(_kv("Abonent (ISAS)", [
                     ("client_code", customer.get("client_code")),
-                    ("nazwa", customer.get("name")), ("adres", customer.get("address")),
+                    ("nazwa", customer.get("name")),
+                    ("adres", customer.get("address")),
                     ("ID", customer.get("id")),
                 ]))
 
+            if hist:
+                result["tables"].append(_table("radacct (%s dni, %s sesji)" % (days, len(hist)),
+                                               RADACCT_COLS, hist, align=RADACCT_ALIGN))
             if client.nat444:
-                result["tables"].append(_table(f"NAT444 (ostatnie {days} dni)", NAT444_COLS,
+                result["tables"].append(_table("NAT444 (ostatnie %s dni)" % days, NAT444_COLS,
                                                client.nat444, align=NAT444_ALIGN))
             if client.nat1n:
-                result["tables"].append(_table("Historia NAT 1:1 / 1:N", NAT1N_COLS,
-                                               client.nat1n))
-            if hist:
-                result["tables"].append(_table(f"radacct ({days} dni)", RADACCT_COLS, hist,
-                                               align=RADACCT_ALIGN))
+                result["tables"].append(_table("Historia NAT 1:N (AGRyPrzeladowanie)",
+                                               NAT1N_COLS, client.nat1n))
             if firewall:
                 result["tables"].append(_table("Firewall (forward)", FW_COLS, firewall,
                                                align=FW_ALIGN))
             if include_raw and client.raw:
                 rows = client.raw_rows()
-                result["tables"].append(_table(f"Parametry z routera ({len(rows)})",
-                                               ["parametr", "wartość"], rows))
+                result["tables"].append(_table("Parametry z routera (%s)" % len(rows),
+                                               ["parametr", "wartosc"], rows))
             result["session"] = client.to_dict(include_raw=include_raw)
         return result
 
-    # ------------------------------------------------------------------ NAT444 / historia
+    # ------------------------------------------------------------ NAT444 / historia
     def nat444(self, ip, days=None, limit=200, active_only=False):
-        rows = self.ctx.db.nat444_by_ip(ip, days=days or self.nat444_days,
-                                        limit=limit, active_only=active_only)
-        return {"title": f"nat444 {ip}", "count": len(rows), "kv": [], "show_count": True,
-                "tables": [_table(f"NAT444 dla {ip}", NAT444_COLS, rows,
+        rows = self._call("nat444_by_ip", ip, days=days or self.nat444_days,
+                          limit=limit, active_only=active_only) or []
+        return {"title": "nat444 %s" % ip, "count": len(rows), "kv": [], "show_count": True,
+                "tables": [_table("NAT444 dla %s" % ip, NAT444_COLS, rows,
                                   align=NAT444_ALIGN)], "rows": rows}
 
     def history(self, ident, days=None, limit=None, active_only=False):
         days = int(days or self.nat444_days)
         limit = int(limit or self.history_limit)
         rows = self._radacct(ident, days=days, limit=limit, active_only=active_only)
-        notes = [f"szukano po login / acctuniqueid / acctsessionid / IPv4 — okno {days} dni, limit {limit}"]
-        if not rows:
-            rows = self._radacct(ident, days=max(days, self.timeline_fallback_days),
-                                 limit=limit, active_only=active_only)
+        notes = ["szukano po login / acctuniqueid / acctsessionid / IPv4 - okno %s dni, limit %s"
+                 % (days, limit)]
+        error = self.last_radacct_error
+        if not rows and not error:
+            span = max(days, self.timeline_fallback_days)
+            rows = self._radacct(ident, days=span, limit=limit, active_only=active_only)
+            error = self.last_radacct_error
             if rows:
-                notes.append(f"brak w {days} dni — poszerzono do {self.timeline_fallback_days} dni")
-        return {"title": f"radacct {ident}", "count": len(rows), "kv": [], "notes": notes,
-                "tables": [_table(f"radacct: {ident}", RADACCT_COLS, rows,
-                                  align=RADACCT_ALIGN)], "rows": rows, "show_count": True}
+                notes.append("brak w %s dni - poszerzono do %s dni" % (days, span))
+        if error:
+            notes.append("blad radacct: %s" % error)
+        result = {"title": "radacct %s" % ident, "count": len(rows), "kv": [], "notes": notes,
+                  "show_count": True,
+                  "tables": [_table("radacct: %s (%s sesji)" % (ident, len(rows)),
+                                    RADACCT_COLS, rows, align=RADACCT_ALIGN)], "rows": rows}
+        if error and not rows:
+            result["error"] = "radacct: %s" % error
+        return result
 
-    # ------------------------------------------------------------------ timeline
+    # ------------------------------------------------------------ timeline
+    @staticmethod
+    def _merge_runs(items, gap=180, now=None):
+        """[{'ip','start_ts','stop_ts'}] -> scalone przedzialy tego samego IP."""
+        now = now or time.time()
+        runs = []
+        for item in sorted(items, key=lambda i: i["start_ts"]):
+            start = float(item["start_ts"])
+            stop = float(item.get("stop_ts") or now)
+            if runs and runs[-1]["ip"] == item["ip"] and start - runs[-1]["stop_ts"] <= gap:
+                runs[-1]["stop_ts"] = max(runs[-1]["stop_ts"], stop)
+            else:
+                runs.append({"ip": item["ip"], "start_ts": start, "stop_ts": stop})
+        return runs
+
     def timeline(self, ident, days=None):
         now = time.time()
         req_days = int(days or self.timeline_days)
         notes = []
 
-        hist = self._radacct(ident, days=req_days, limit=1000)
-        if not hist:
-            hist = self._radacct(ident, days=max(req_days, self.timeline_fallback_days),
-                                 limit=1000)
+        hist = self._radacct(ident, days=req_days, limit=2000)
+        error = self.last_radacct_error
+        if not hist and not error:
+            span = max(req_days, self.timeline_fallback_days)
+            hist = self._radacct(ident, days=span, limit=2000)
+            error = self.last_radacct_error
             if hist:
-                notes.append(f"brak sesji w {req_days} dni — okno poszerzone do "
-                             f"{max(req_days, self.timeline_fallback_days)} dni")
+                notes.append("brak sesji w %s dni - okno poszerzone do %s dni" % (req_days, span))
+        if error:
+            notes.append("radacct: %s" % error)
 
         sessions = self._match_ident(ident)
         client = self._to_client(sessions[0]) if sessions else None
-        login = client.username if client else (hist[0]["username"] if hist else None)
-        ip = client.pppoe_ip if client else (hist[0]["ip"] if hist else None)
+        login = client.username if client else (hist[0].get("username") if hist else None)
+        ip = client.pppoe_ip if client else (hist[0].get("ip") if hist else None)
 
         starts = [h["start_ts"] for h in hist if h.get("start_ts")]
         window_from = min([now - req_days * 86400] + starts)
-        if client and client.uptime:
+        if client is not None and client.uptime:
             window_from = min(window_from, now - client.uptime)
-        window_to = now
 
         def bar(from_ts, to_ts, label, kind, meta=None):
-            return {"from_ts": float(from_ts), "to_ts": float(to_ts or now),
-                    "from": _iso(from_ts), "to": _iso(to_ts or now),
+            to_ts = to_ts or now
+            return {"from_ts": float(from_ts), "to_ts": float(to_ts),
+                    "from": _iso(from_ts), "to": _iso(to_ts),
                     "label": label or "", "kind": kind, "meta": meta or {}}
 
-        # 1) sesje PPPoE
-        sessions_lane = []
+        # 1) sesje z radacct (wszystkie, nie tylko aktywne)
+        session_bars = []
         for item in hist:
             if not item.get("start_ts"):
                 continue
-            sessions_lane.append(bar(item["start_ts"], item.get("stop_ts"),
-                                     item.get("cause") or ("active" if item.get("active") else ""),
-                                     "active" if item.get("active") else "done",
-                                     {k: item.get(k) for k in ("ip", "session_id", "nas",
-                                                               "duration", "rx", "tx")}))
-        if client and client.uptime and not any(s["kind"] == "active" for s in sessions_lane):
-            sessions_lane.append(bar(now - client.uptime, now, "active (cache)", "active",
-                                     {"ip": client.pppoe_ip, "source": "cache"}))
+            session_bars.append(bar(item["start_ts"], item.get("stop_ts"),
+                                    item.get("cause") or ("active" if item.get("active") else ""),
+                                    "active" if item.get("active") else "done",
+                                    {k: item.get(k) for k in ("ip", "session_id", "nas",
+                                                              "duration", "rx", "tx")}))
+        if client is not None and client.uptime and \
+                not any(b["kind"] == "active" for b in session_bars):
+            session_bars.append(bar(now - client.uptime, now, "active (cache)", "active",
+                                    {"ip": client.pppoe_ip, "source": "cache"}))
 
-        # 2) IPv4 z radacct
-        ipv4_lane = []
-        for item in hist:
-            if item.get("start_ts") and item.get("ip"):
-                ipv4_lane.append(bar(item["start_ts"], item.get("stop_ts"), item["ip"], "v4",
-                                     {"nas": item.get("nas")}))
-        if client and not ipv4_lane:
-            ipv4_lane.append(bar(now - (client.uptime or 0), now, client.pppoe_ip, "v4",
+        # 2) IPv4 - scalone okresy tego samego adresu
+        raw_v4 = [{"ip": item["ip"], "start_ts": item["start_ts"], "stop_ts": item.get("stop_ts")}
+                  for item in hist if item.get("start_ts") and item.get("ip")]
+        merged = self._merge_runs(raw_v4, now=now)
+        ipv4_bars = [bar(run["start_ts"], run["stop_ts"], run["ip"], "v4") for run in merged]
+        if client is not None and not ipv4_bars:
+            ipv4_bars.append(bar(now - (client.uptime or 0), now, client.pppoe_ip, "v4",
                                  {"source": "cache"}))
 
-        # 3) próbki MPAGR: IPv6 / PD / prędkość
+        # 3) probki MPAGR: IPv6 / PD / predkosc
         samples = []
-        if login and getattr(self.ctx, "history", None) is not None:
+        store = getattr(self.ctx, "history", None)
+        if login and store is not None:
             try:
-                samples = self.ctx.history.series(login, since=window_from - 3600)
+                samples = store.series(login, since=window_from - 3600) or []
             except Exception as exc:
-                self.logger.log("exception", f"history: {exc}", "DIAG")
+                self.logger.log("exception", "history: %s" % exc, "DIAG")
         samples.sort(key=lambda s: s.get("ts") or 0)
-        if not samples:
-            notes.append("brak próbek historii MPAGR (IPv6/PD/prędkość) — "
-                         "pojawią się po kilku cyklach poll")
+        if not samples and not hist:
+            notes.append("brak probek historii MPAGR - pojawia sie po kilku cyklach poll")
 
         def runs(field, kind):
             out, current = [], None
@@ -462,115 +577,138 @@ class Diagnostics:
                     continue
                 ts = sample.get("ts")
                 if current is None or current["label"] != str(value):
-                    if current:
-                        current["to_ts"] = ts
+                    if current is not None:
+                        current["to_ts"] = float(ts)
                         current["to"] = _iso(ts)
                         out.append(current)
                     current = bar(ts, None, str(value), kind)
-            if current:
+            if current is not None:
                 out.append(current)
             return out
 
-        # 4) NAT444
-        nat_lane = []
+        # 4) NAT444 + NAT 1:1/1:N
+        nat_bars = []
         if ip:
-            try:
-                for row in self.ctx.db.nat444_by_ip(ip, days=max(req_days, 30), limit=1000):
-                    if not row.get("start_ts"):
-                        continue
-                    nat_lane.append(bar(row["start_ts"], row.get("stop_ts"),
-                                        f"{row.get('public_ip')}:{row.get('port_start')}-"
-                                        f"{row.get('port_end')}",
-                                        "active" if row.get("active") else "nat", row))
-            except Exception as exc:
-                self.logger.log("exception", f"timeline nat444: {exc}", "DIAG")
-
-        # 5) NAT 1:1 / 1:N (publiczne IP)
-        nat1n_lane = []
+            for row in self._call("nat444_by_ip", ip, days=max(req_days, 30), limit=1000) or []:
+                start_ts = row.get("start_ts") or _ts(row.get("start"))
+                if not start_ts:
+                    continue
+                nat_bars.append(bar(start_ts, row.get("stop_ts") or _ts(row.get("stop")),
+                                    "%s:%s-%s" % (row.get("public_ip"), row.get("port_start"),
+                                                  row.get("port_end")),
+                                    "active" if row.get("active") else "nat", row))
+        nat1n_bars = []
         if ip:
-            try:
-                for row in self.ctx.db.nat1n_actual(ip, limit=200):
-                    start_ts = _ts(row.get("start"))
-                    if not start_ts:
-                        continue
-                    nat1n_lane.append(bar(start_ts, _ts(row.get("stop")),
-                                          str(row.get("external_ip")),
-                                          "active" if row.get("active") else "nat", row))
-            except Exception as exc:
-                self.logger.log("exception", f"timeline nat1n: {exc}", "DIAG")
+            for row in self._call("nat1n_actual", ip, limit=200) or []:
+                start_ts = _ts(row.get("start"))
+                if not start_ts:
+                    continue
+                nat1n_bars.append(bar(start_ts, _ts(row.get("stop")), row.get("external_ip"),
+                                      "active" if row.get("active") else "nat", row))
 
-        lanes = [
-            {"id": "session", "label": "Sesje PPPoE", "css": "sess", "bars": sessions_lane},
-            {"id": "ipv4", "label": "IPv4 (adresacja)", "css": "v4", "bars": ipv4_lane},
-            {"id": "ipv6_nd", "label": "IPv6 ND /64", "css": "v6", "bars": runs("ip6", "v6")},
-            {"id": "ipv6_pd", "label": "IPv6 PD", "css": "v6pd", "bars": runs("ip6dp", "v6pd")},
-            {"id": "band", "label": "Prędkość d/u", "css": "band", "bars": runs("band", "band")},
-            {"id": "nat444", "label": "NAT444 public IP", "css": "nat", "bars": nat_lane},
-            {"id": "nat1n", "label": "NAT 1:1 / 1:N", "css": "nat1n", "bars": nat1n_lane},
-        ]
+        ips = [run["ip"] for run in merged]
+        summary = {"sessions": len(session_bars), "ip_changes": max(0, len(ips) - 1),
+                   "unique_ips": len(set(ips)), "samples": len(samples),
+                   "nat444": len(nat_bars)}
+        if summary["ip_changes"]:
+            notes.append("zmian IPv4 w oknie: %s (unikalnych adresow: %s)"
+                         % (summary["ip_changes"], summary["unique_ips"]))
 
         return {"ident": str(ident), "login": login, "ip": ip,
-                "from": _iso(window_from), "to": _iso(window_to),
-                "from_ts": window_from, "to_ts": window_to, "days": req_days,
-                "lanes": lanes, "samples": len(samples), "sessions": hist, "notes": notes}
+                "from": _iso(window_from), "to": _iso(now),
+                "from_ts": window_from, "to_ts": now, "days": req_days,
+                "samples": len(samples), "sessions": hist, "notes": notes,
+                "summary": summary,
+                "lanes": [
+                    {"id": "session", "label": "Sesje PPPoE", "css": "sess", "bars": session_bars},
+                    {"id": "ipv4", "label": "IPv4 (adresacja)", "css": "v4", "bars": ipv4_bars},
+                    {"id": "ipv6_nd", "label": "IPv6 ND /64", "css": "v6", "bars": runs("ip6", "v6")},
+                    {"id": "ipv6_pd", "label": "IPv6 PD", "css": "v6pd", "bars": runs("ip6dp", "v6pd")},
+                    {"id": "band", "label": "Predkosc d/u", "css": "band", "bars": runs("band", "band")},
+                    {"id": "nat444", "label": "NAT444 public IP", "css": "nat", "bars": nat_bars},
+                    {"id": "nat1n", "label": "NAT 1:N (AGRyPrzeladowanie)", "css": "nat1n", "bars": nat1n_bars},
+                ]}
 
-    # ------------------------------------------------------------------ akcje
+    # ------------------------------------------------------------ akcje
     def actions(self, limit=50):
         try:
-            items = self.ctx.action_log.last(int(limit))
+            items = self.ctx.action_log.last(int(limit)) or []
         except Exception as exc:
-            self.logger.log("exception", f"actions: {exc}", "DIAG")
+            self.logger.log("exception", "actions: %s" % exc, "DIAG")
             return []
         for item in items:
             ts = item.get("ts")
             item["time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
+            if not item.get("login"):
+                item["login"] = _action_login(item)
         return items
 
-    def actions_view(self, limit=100):
+    def actions_view(self, limit=None):
+        limit = int(limit or self.action_limit)
         items = self.actions(limit)
-        rows = [[a.get("time"), a.get("id"), a.get("kind"), a.get("login"), a.get("ip"),
-                 a.get("method"), a.get("status"), a.get("duration_ms"), a.get("nas"),
-                 a.get("error") or a.get("reason") or ""] for a in items]
+        rows = [[a.get("time"), a.get("id"), a.get("kind"), _action_login(a), a.get("ip"),
+                 a.get("method") or "-", a.get("status"), a.get("duration_ms"),
+                 a.get("nas"), _short(_action_error(a), 70)] for a in items]
         return {"title": "actions", "count": len(items), "kv": [], "show_count": True,
-                "tables": [_table(f"Ostatnie akcje ({len(items)})", ACTION_COLS, rows,
+                "rows": items,
+                "tables": [_table("Ostatnie akcje (%s)" % len(items), ACTION_COLS, rows,
                                   align=ACTION_ALIGN,
-                                  note="szczegóły: 'action <id>' / GET /actions/<id>")],
-                "rows": items}
+                                  note="szczegoly: 'action <id>' / GET /diag/action/<id>")]}
 
     def action(self, action_id):
+        found = None
         for item in self.actions(500):
             if str(item.get("id")) == str(action_id):
-                kv = _kv(f"Akcja {action_id}", [
-                    ("czas", item.get("time")), ("kind", item.get("kind")),
-                    ("login", item.get("login")), ("ip", item.get("ip")),
-                    ("router", item.get("router")), ("metoda", item.get("method")),
-                    ("status", item.get("status")), ("powód", item.get("reason")),
-                    ("nas", item.get("nas")), ("acct-session-id", item.get("session_id")),
-                    ("kod RADIUS", item.get("code")), ("partial", item.get("partial")),
-                    ("czas [ms]", item.get("duration_ms")), ("cut", item.get("cut")),
-                    ("błąd", item.get("error")),
-                ])
-                tables = []
-                output = item.get("output") or []
-                if output:
-                    tables.append(_table("Odpowiedź urządzenia", ["linia"],
-                                         [[line] for line in output]))
-                return {"title": f"action {action_id}", "kv": [kv], "tables": tables}
-        return {"title": f"action {action_id}", "kv": [], "tables": [],
-                "error": f"nie znaleziono akcji {action_id} (ostatnie 500)"}
+                found = item
+                break
+        if found is None:
+            return {"title": "action %s" % action_id, "kv": [], "tables": [],
+                    "error": "nie znaleziono akcji %s (ostatnie 500)" % action_id}
 
-    # ------------------------------------------------------------------ terminate
+        kv = _kv("Akcja %s" % action_id, [
+            ("czas", found.get("time")),
+            ("kind", found.get("kind")),
+            ("login", _action_login(found)),
+            ("ip", found.get("ip")),
+            ("router", found.get("router")),
+            ("metoda", found.get("method")),
+            ("status", found.get("status")),
+            ("powod", found.get("reason")),
+            ("nas", found.get("nas")),
+            ("acct-session-id", found.get("session_id")),
+            ("kod RADIUS", found.get("code")),
+            ("partial", found.get("partial")),
+            ("czas [ms]", found.get("duration_ms")),
+            ("cut", found.get("cut")),
+            ("blad", _action_error(found)),
+        ])
+
+        tables = []
+        output = found.get("output") or []
+        if output:
+            tables.append(_table("Odpowiedz urzadzenia (%s linii)" % len(output),
+                                 ["linia"], [[line] for line in output]))
+        raw = [[k, _short(v, 120)] for k, v in sorted(found.items()) if k not in LONG_FIELDS]
+        if raw:
+            tables.append(_table("Wszystkie pola akcji (%s)" % len(raw),
+                                 ["pole", "wartosc"], raw,
+                                 note="pelny zapis z ActionLog (redis)"))
+        return {"title": "action %s" % action_id, "kv": [kv], "tables": tables,
+                "action": found}
+
+    # ------------------------------------------------------------ terminate
     @staticmethod
     def _method(method):
         method = str(method or "radius").lower()
         return "ssh" if method in ("ssh", "router", "cut") else "radius"
 
-    def _result_table(self, results):
-        return _table("Wynik rozłączenia",
+    @staticmethod
+    def _result_table(results):
+        return _table("Wynik rozlaczenia",
                       ["login", "ip", "router", "method", "status", "cut", "nas", "error"],
-                      [[r.get("login"), r.get("ip"), r.get("router"), r.get("method"),
-                        r.get("status"), r.get("cut"), r.get("nas"),
-                        r.get("error") or r.get("reason") or ""] for r in results])
+                      [[r.get("login") or r.get("username"), r.get("ip"), r.get("router"),
+                        r.get("method"), r.get("status"), r.get("cut"), r.get("nas"),
+                        _short(_action_error(r), 70)] for r in results])
 
     def terminate(self, field="login", match=None, router=None, method="radius",
                   force=False, dry_run=None, reason="diagnostics"):
@@ -585,24 +723,24 @@ class Diagnostics:
         targets = self._match(field, match, router_name)
         if not targets and router_name:
             targets = self._match(field, match, None)
-            notes.append(f"filtr routera {router_name} nie dał trafień — szukano globalnie")
+            notes.append("filtr routera %s nie dal trafien - szukano globalnie" % router_name)
         if not targets:
             return {"status": "not_found", "count": 0, "method": method, "results": [],
-                    "tables": [_table("Wynik rozłączenia", ["login", "ip", "status"], [])],
-                    "notes": notes,
-                    "error": f"brak sesji dla {field}={match}"
-                             + (f" (router {router_name})" if router_name else "")}
+                    "notes": notes, "show_count": True,
+                    "tables": [self._result_table([])],
+                    "error": "brak sesji dla %s=%s%s"
+                             % (field, match, " (router %s)" % router_name if router_name else "")}
         if len(targets) > self.max_targets and not force:
             return {"status": "blocked", "count": len(targets), "method": method,
                     "results": [], "notes": notes, "tables": [],
-                    "error": f"{len(targets)} sesji > limit {self.max_targets} — użyj force"}
+                    "error": "%s sesji > limit %s - uzyj force" % (len(targets), self.max_targets)}
 
-        dry = self.ctx.cfg.get("dry_run") if dry_run is None else bool(dry_run)
+        dry = (getattr(self.ctx, "cfg", {}) or {}).get("dry_run") if dry_run is None else bool(dry_run)
         results = []
         for session in targets:
             client = self._to_client(session)
-            record = {"login": client.username, "ip": client.pppoe_ip,
-                      "router": client.router, "method": method}
+            record = {"login": client.username, "username": client.username,
+                      "ip": client.pppoe_ip, "router": client.router, "method": method}
             if dry:
                 record.update(status="skipped", reason="dry_run")
             elif method == "ssh":
@@ -610,38 +748,36 @@ class Diagnostics:
             else:
                 action = Action("disconnect", client.username, client.pppoe_ip,
                                 client.router, reason)
-                record.update(self.ctx.executor.execute(action, force=True))
-            record["method"] = method
-            log = "p2" if record.get("status") == "ok" else "e2"
-            self.logger.display(log, f"terminate {client.username}@{client.pppoe_ip} "
-                                     f"via {method}: {record.get('status')}"
-                                     f"{' — ' + record['error'] if record.get('error') else ''}",
+                try:
+                    result = self.ctx.executor.execute(action, force=True) or {}
+                except Exception as exc:
+                    result = {"status": "error", "error": "%s: %s" % (type(exc).__name__, exc)}
+                record.update(result)
+                record["login"] = record.get("login") or client.username
+                record["method"] = result.get("method") or method
+            level = "p2" if record.get("status") == "ok" else "e2"
+            self.logger.display(level, "terminate %s@%s via %s: %s%s"
+                                % (client.username, client.pppoe_ip, method,
+                                   record.get("status"),
+                                   (" [%s]" % _action_error(record)) if _action_error(record) else ""),
                                 "DIAG")
             results.append(record)
 
         return {"status": "ok", "count": len(results), "method": method, "dry_run": dry,
-                "results": results, "notes": notes,
-                "tables": [self._result_table(results)], "show_count": True}
+                "results": results, "notes": notes, "show_count": True,
+                "tables": [self._result_table(results)]}
 
     def _terminate_ssh(self, client):
-        router = self.ctx.routers.get(client.router) if self.ctx.routers else None
-        if router is None:
-            return {"status": "error", "error": f"brak routera {client.router}"}
         try:
-            out = router.cut_access_user(client.username)
+            router = self.ctx.routers.get(client.router) if self.ctx.routers else None
+        except Exception:
+            router = None
+        if router is None:
+            return {"status": "error", "error": "brak routera %s" % client.router}
+        try:
+            out = router.cut_access_user(client.username) or {}
         except Exception as exc:
-            self.logger.log("exception", f"cut_access_user: {exc}", "ROUTER")
-            return {"status": "error", "error": str(exc)}
+            self.logger.log("exception", "cut_access_user: %s" % exc, "ROUTER")
+            return {"status": "error", "error": "%s: %s" % (type(exc).__name__, exc)}
         return {"status": out.get("status", "ok"), "cut": out.get("cut"),
                 "output": out.get("output"), "error": out.get("error")}
-
-
-def _ts(value):
-    if not value:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except ValueError:
-        return None

@@ -321,6 +321,7 @@ class Router:
             tmp.raw = raw
             tmp.collected_at = time.time()
 
+            tmp.apply_huawei_params(params)   # v7
             clients[tmp.pppoe_ip] = tmp
         return clients
 
