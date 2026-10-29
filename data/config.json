@@ -63,37 +63,32 @@
     "ui_port": 8443
   },
 
-    "auth": {
+"auth": {
     "enabled": true,
-    "mode": "tacacs",
+    "mode": "pam",
     "fallback_local": true,
-    "fallback_on_deny": false,
-    "group": "mpagr",
-    "session_ttl": 43200,
-    "cookie": "mpagr_sid",
-    "cookie_secure": false,
+    "pam": {
+      "enabled": true,
+      "isolated": true,
+      "isolated_timeout": 15,
+      "service": "mpagr",
+      "services": ["login", "common-auth"],
+      "role_map": {
+        "mpagr-admin": "admin",
+        "mpagr-noc": "noc",
+        "mpagr-operator": "operator",
+        "mpagr-readonly": "readonly",
+        "wheel": "admin",
+        "sudo": "operator"
+      },
+      "default_role": "readonly",
+      "deny_users": ["nobody", "daemon", "bin", "sys"]
+    },
     "local_users": [
-      {
-        "user": "admin",
+      { "user": "admin",
         "password_sha256": "aa449ad867115b2c2a2010cbef922ade3aeaf2e7db2721177b94ac03deb1caaf",
-        "role": "admin",
-        "team": "ops",
-        "description": "awaryjny admin lokalny"
-      }
+        "role": "admin", "team": "ops" }
     ]
-  },
-
-  "tacacs": {
-    "enabled": true,
-    "servers": [
-      { "host": "192.168.100.121", "port": 49, "key": "Huawei@123", "timeout": 5 }
-    ],
-    "encrypt": true,
-    "authen_type": null,
-    "authorization": false,
-    "accounting": true,
-    "service": "shell",
-    "source": "0.0.0.0"
   },
 
   "ssh": {
@@ -105,6 +100,12 @@
     "allow_exec": true,
     "max_sessions": 10
   },
+
+
+  "tacacs": {
+    "enabled": false
+  },
+
   "shell": {
     "history": "~/.mpagr_history",
     "vi_mode": false,
