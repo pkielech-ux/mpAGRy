@@ -189,6 +189,17 @@ def create_app(app_ctx) -> FastAPI:
         return {"principal": principal.to_dict() if principal else None,
                 "auth": auth.health()}
 
+    @api.get("/ui/status", dependencies=[read])
+    def ui_status():
+        """Lekki status dla paska konsoli web (bez dotykania baz danych)."""
+        try:
+            jobs = app_ctx.jobs.size()
+        except Exception:
+            jobs = 0
+        return {"sessions": cache.count(), "cache_age": cache.age(), "jobs": jobs,
+                "blocked": Mem.blocked(),
+                "ppp": getattr(app_ctx.ppp, "last_summary", None)}
+
     # -------------------------------------------------------------- status
     @api.get("/health", dependencies=[read])
     def health():

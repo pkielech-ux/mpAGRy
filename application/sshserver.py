@@ -1,10 +1,14 @@
-"""Serwer SSH dla konsoli MPAGR.
+"""Serwer SSH dla konsoli MPAGR - parytet z lokalnym shellem.
 
-  ssh -p 55200 -l pkielech host                     # tryb interaktywny
-  ssh -p 55200 -l pkielech host "pppoe stats"       # tryb exec
+v20:
+  * poprawne parsowanie sekwencji ESC WEWNATRZ bufora (strzalki, Home/End, Delete).
+    Poprzednia wersja wolala chan.recv() w srodku bufora, wiec "[A" trafialo do
+    linii jako tekst i historia nie dzialala.
+  * pasek statusu na dole ekranu (scroll region + ostatnia linia), jak
+    bottom_toolbar w prompt_toolkit; odswiezany po kazdej komendzie i resize.
+  * Ctrl-L czysci ekran i odrysowuje pasek; szerokosc tabel z PTY klienta.
 
-Uruchamiany jako watek: MPAGR.start_ssh() / main.py run (autostart).
-Awaria SSH (zajety port, brak paramiko) NIE zatrzymuje procesu glownego.
+Uruchamiany jako watek: main.py run (start_ssh) - awaria SSH nie zabija procesu.
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ import socket
 import sys
 import threading
 
+from . import table
 from .logger import Logger
 from .paths import resolve
 
@@ -26,98 +31,260 @@ except ImportError:                       # pragma: no cover
 MAX_LINE = 4096
 _CAPTURE_LOCK = threading.Lock()
 
+COMPLETIONS = ("help", "status", "whoami", "router", "refresh", "history", "clear",
+               "log", "actions", "action", "pppoe", "client", "exit", "quit")
 
+
+def _host_label():
+    name = ""
+    try:
+        name = socket.gethostname().split(".")[0]
+    except Exception:
+        name = "mpagr"
+    return (name or "mpagr")[:14]
+
+
+def _version():
+    try:
+        from .agr import VERSION
+        return VERSION
+    except Exception:
+        return "-"
+
+
+# ------------------------------------------------------------------ edytor linii
 class LineEditor:
-    """Minimalny edytor linii: echo, backspace, Ctrl-U/K/C/D, historia up/down."""
+    """Edytor linii: echo, backspace, Ctrl-U/K/W/L/C/D, historia, Tab."""
 
-    def __init__(self, chan, history=None, prompt="mpagr> "):
+    def __init__(self, chan, history=None, prompt="mpagr> ", completions=None,
+                 redraw_cb=None):
         self.chan = chan
         self.history = history if history is not None else []
         self.prompt = prompt
+        self.completions = list(completions or ())
+        self.redraw_cb = redraw_cb
+        self._pending = b""
 
+    # ------------------------------------------------ niskopoziomowe
+    def _send(self, data):
+        try:
+            self.chan.sendall(data)
+            return True
+        except Exception:
+            return False
+
+    def _recv(self):
+        try:
+            return self.chan.recv(1024)
+        except Exception:
+            return b""
+
+    @staticmethod
+    def _escape(data, pos):
+        """(sekwencja, zuzyte_bajty) albo (None, -1) gdy niepelna."""
+        size = len(data)
+        if pos + 1 >= size:
+            return None, -1
+        intro = data[pos + 1]
+        if intro in (0x5B, 0x4F):                     # '[' lub 'O'
+            index = pos + 2
+            while index < size and not (0x40 <= data[index] <= 0x7E):
+                index += 1
+            if index >= size:
+                return None, -1
+            return data[pos:index + 1], index + 1 - pos
+        return data[pos:pos + 2], 2
+
+    # ------------------------------------------------ glowna petla
     def read(self):
         buf, index = [], 0
         hist_pos = len(self.history)
         saved = ""
-        self.chan.sendall(self.prompt.encode())
+        if not self._send(self.prompt.encode()):
+            return None
 
-        def redraw(text, cursor):
-            self.chan.sendall(b"\r\x1b[K" + self.prompt.encode() + text.encode())
-            back = len(text) - cursor
+        def redraw():
+            self._send(b"\r\x1b[K" + self.prompt.encode() + "".join(buf).encode())
+            back = len(buf) - index
             if back > 0:
-                self.chan.sendall(b"\x1b[%dD" % back)
+                self._send(b"\x1b[%dD" % back)
 
         while True:
-            try:
-                chunk = self.chan.recv(256)
-            except Exception:
-                return None
+            chunk = self._pending + self._recv()
+            self._pending = b""
             if not chunk:
                 return None
-            for byte in chunk:
-                char = bytes([byte])
-                if char in (b"\r", b"\n"):
-                    self.chan.sendall(b"\r\n")
+            pos, size = 0, len(chunk)
+            while pos < size:
+                byte = chunk[pos]
+
+                if byte == 0x1B:                      # ESC - sekwencja sterujaca
+                    seq, used = self._escape(chunk, pos)
+                    if used < 0:                      # niepelna - czekaj na reszte
+                        self._pending = chunk[pos:]
+                        pos = size
+                        break
+                    pos += used
+                    if seq in (b"\x1b[A", b"\x1bOA"):                 # ↑
+                        if hist_pos > 0:
+                            if hist_pos == len(self.history):
+                                saved = "".join(buf)
+                            hist_pos -= 1
+                            buf[:] = list(self.history[hist_pos])
+                            index = len(buf)
+                            redraw()
+                    elif seq in (b"\x1b[B", b"\x1bOB"):               # ↓
+                        if hist_pos < len(self.history) - 1:
+                            hist_pos += 1
+                            buf[:] = list(self.history[hist_pos])
+                        else:
+                            hist_pos = len(self.history)
+                            buf[:] = list(saved)
+                        index = len(buf)
+                        redraw()
+                    elif seq in (b"\x1b[C", b"\x1bOC"):               # →
+                        if index < len(buf):
+                            index += 1
+                            self._send(b"\x1b[C")
+                    elif seq in (b"\x1b[D", b"\x1bOD"):               # ←
+                        if index > 0:
+                            index -= 1
+                            self._send(b"\x1b[D")
+                    elif seq in (b"\x1b[H", b"\x1bOH", b"\x1b[1~", b"\x1b[7~"):
+                        index = 0
+                        redraw()
+                    elif seq in (b"\x1b[F", b"\x1bOF", b"\x1b[4~", b"\x1b[8~"):
+                        index = len(buf)
+                        redraw()
+                    elif seq == b"\x1b[3~":                           # Delete
+                        if index < len(buf):
+                            del buf[index]
+                            redraw()
+                    continue
+
+                pos += 1
+                if byte in (0x0D, 0x0A):              # Enter
+                    self._send(b"\r\n")
                     line = "".join(buf)
                     if line.strip():
                         self.history.append(line)
                     return line
-                if char == b"\x03":
-                    self.chan.sendall(b"^C\r\n")
+                if byte == 0x03:                      # Ctrl-C
+                    self._send(b"^C\r\n")
                     return "\x03"
-                if char == b"\x04":
+                if byte == 0x04:                      # Ctrl-D
                     if not buf:
-                        self.chan.sendall(b"\r\n")
+                        self._send(b"\r\n")
                         return None
                     continue
-                if char in (b"\x7f", b"\x08"):
+                if byte == 0x0C:                      # Ctrl-L
+                    self._send(b"\x1b[2J\x1b[H")
+                    if callable(self.redraw_cb):
+                        self.redraw_cb()
+                    redraw()
+                    continue
+                if byte in (0x7F, 0x08):              # backspace
                     if index > 0:
                         buf.pop(index - 1)
                         index -= 1
-                        redraw("".join(buf), index)
+                        redraw()
                     continue
-                if char == b"\x15":
-                    buf, index = [], 0
-                    redraw("", 0)
+                if byte == 0x15:                      # Ctrl-U
+                    buf.clear()
+                    index = 0
+                    redraw()
                     continue
-                if char == b"\x0b":
+                if byte == 0x17:                      # Ctrl-W
+                    text = "".join(buf)
+                    cut = len(text.rstrip())
+                    while cut > 0 and text[cut - 1] != " ":
+                        cut -= 1
+                    buf[:] = list(text[:cut])
+                    index = len(buf)
+                    redraw()
+                    continue
+                if byte == 0x0B:                      # Ctrl-K
                     del buf[index:]
-                    redraw("".join(buf), index)
+                    redraw()
                     continue
-                if char == b"\x1b":
-                    try:
-                        seq = self.chan.recv(2)
-                    except Exception:
-                        return None
-                    if seq == b"[A" and hist_pos > 0:
-                        if hist_pos == len(self.history):
-                            saved = "".join(buf)
-                        hist_pos -= 1
-                        buf = list(self.history[hist_pos])
-                        index = len(buf)
-                        redraw("".join(buf), index)
-                    elif seq == b"[B":
-                        if hist_pos < len(self.history) - 1:
-                            hist_pos += 1
-                            buf = list(self.history[hist_pos])
-                        else:
-                            hist_pos = len(self.history)
-                            buf = list(saved)
-                        index = len(buf)
-                        redraw("".join(buf), index)
-                    elif seq == b"[D" and index > 0:
-                        index -= 1
-                        self.chan.sendall(b"\x1b[D")
-                    elif seq == b"[C" and index < len(buf):
-                        index += 1
-                        self.chan.sendall(b"\x1b[C")
+                if byte == 0x09:                      # Tab
+                    text = "".join(buf)
+                    if " " not in text.strip():
+                        prefix = text.strip()
+                        matches = sorted(c for c in self.completions
+                                         if c.startswith(prefix))
+                        if len(matches) == 1:
+                            buf[:] = list(matches[0] + " ")
+                            index = len(buf)
+                            redraw()
+                        elif matches:
+                            self._send(b"\r\n" + "  ".join(matches).encode() + b"\r\n")
+                            redraw()
                     continue
                 if 32 <= byte < 127 and len(buf) < MAX_LINE:
                     buf.insert(index, chr(byte))
                     index += 1
-                    redraw("".join(buf), index)
+                    redraw()
 
 
+# ------------------------------------------------------------------ pasek statusu
+class StatusBar:
+    """Dolna linia ekranu - odpowiednik bottom_toolbar z prompt_toolkit."""
+
+    def __init__(self, channel, height=40, enabled=True):
+        self.channel = channel
+        self.height = max(0, int(height or 0))
+        self.enabled = bool(enabled) and self.height >= 4
+        self._lock = threading.RLock()
+        self.text = ""
+
+    def _send(self, data):
+        try:
+            self.channel.sendall(data)
+            return True
+        except Exception:
+            self.enabled = False
+            return False
+
+    def setup(self):
+        with self._lock:
+            if not self.enabled:
+                return
+            if not self._send(("\x1b[1;%dr" % (self.height - 1)).encode()):
+                return
+            self._send(b"\x1b[%d;1H" % self.height)
+
+    def resize(self, width=None, height=None):
+        with self._lock:
+            if height:
+                self.height = max(0, int(height))
+                self.enabled = self.height >= 4
+            if self.enabled:
+                self._send(("\x1b[1;%dr" % (self.height - 1)).encode())
+        self.draw(self.text)
+
+    def draw(self, text=None):
+        if text is not None:
+            self.text = text
+        with self._lock:
+            if not self.enabled:
+                return
+            payload = (b"\x1b7"
+                       + ("\x1b[%d;1H" % self.height).encode()
+                       + b"\x1b[2K\x1b[7m"
+                       + self.text.encode("utf-8", "replace")
+                       + b"\x1b[0m"
+                       + b"\x1b8")
+            self._send(payload)
+
+    def teardown(self):
+        with self._lock:
+            if not self.enabled:
+                return
+            self._send(b"\x1b[r")
+
+
+# ------------------------------------------------------------------ paramiko
 class _Handler(paramiko.ServerInterface if paramiko else object):
     def __init__(self, ctx, auth, banner=""):
         self.ctx = ctx
@@ -127,6 +294,9 @@ class _Handler(paramiko.ServerInterface if paramiko else object):
         self.principal = None
         self.command = None
         self.event = threading.Event()
+        self.term_size = (120, 40)
+        self.bar = None
+        self.status_provider = None
 
     def get_banner(self):
         return (self.banner or "MPAGR", "pl")
@@ -141,8 +311,9 @@ class _Handler(paramiko.ServerInterface if paramiko else object):
             principal = self.auth.authenticate(username, password,
                                                rem_addr=remote, port="ssh")
         except Exception as exc:
-            if self.ctx is not None and getattr(self.ctx, "logger", None):
-                self.ctx.logger.log("exception", "SSH auth: %s" % exc, "SSH")
+            logger = getattr(self.ctx, "logger", None)
+            if logger is not None:
+                logger.log("exception", "SSH auth: %s" % exc, "SSH")
             return paramiko.AUTH_FAILED
         if principal is None:
             return paramiko.AUTH_FAILED
@@ -158,7 +329,37 @@ class _Handler(paramiko.ServerInterface if paramiko else object):
             return paramiko.OPEN_SUCCEEDED
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
-    def check_channel_pty_request(self, *args, **kwargs):
+    def _set_term(self, width, height):
+        try:
+            size = (int(width) or 120, int(height) or 40)
+        except (TypeError, ValueError):
+            size = (120, 40)
+        self.term_size = size
+        return size
+
+    def check_channel_pty_request(self, channel=None, term="xterm", width=120,
+                                  height=40, pixelwidth=0, pixelheight=0,
+                                  modes=None, *_extra):
+        """paramiko: (channel, term, width, height, pixelwidth, pixelheight, modes)."""
+        self._set_term(width, height)
+        return True
+
+    def check_channel_window_change_request(self, channel=None, width=120,
+                                            height=40, pixelwidth=0,
+                                            pixelheight=0, *_extra):
+        self._set_term(width, height)
+        bar = getattr(self, "bar", None)
+        if bar is not None:
+            text = None
+            provider = getattr(self, "status_provider", None)
+            if callable(provider):
+                try:
+                    text = provider()
+                except Exception:
+                    text = None
+            bar.resize(self.term_size[0], self.term_size[1])
+            if text is not None:
+                bar.draw(text)
         return True
 
     def check_channel_shell_request(self, channel):
@@ -171,6 +372,7 @@ class _Handler(paramiko.ServerInterface if paramiko else object):
         return True
 
 
+# ------------------------------------------------------------------ serwer
 class SSHConsoleServer:
     """SSH na porcie z config (ssh.port, domyslnie 55200)."""
 
@@ -185,13 +387,14 @@ class SSHConsoleServer:
         self.banner_text = cfg.get("banner", "MPAGR - MULTIPLAY AGR management")
         self.allow_exec = bool(cfg.get("allow_exec", True))
         self.max_sessions = int(cfg.get("max_sessions", 10))
+        self.status_bar = bool(cfg.get("status_bar", True))
         self._sock = None
         self._thread = None
         self._sessions = 0
         self._running = False
         self.last_error = None
 
-    # -------------------------------------------------------------- klucz hosta
+    # -------------------------------------------------------------- host key
     def _host_key(self):
         path = str(self.host_key_path)
         directory = os.path.dirname(path)
@@ -213,7 +416,6 @@ class SSHConsoleServer:
 
     # -------------------------------------------------------------- start/stop
     def start(self) -> bool:
-        """Bind + watek. Zwraca False (bez wyjatku), gdy sie nie da."""
         if paramiko is None:
             self.last_error = "brak biblioteki paramiko"
             self.logger.display("e1", "SSH wylaczony: %s" % self.last_error, "SSH")
@@ -259,7 +461,7 @@ class SSHConsoleServer:
                 "sessions": self._sessions, "last_error": self.last_error,
                 "alive": bool(self._thread and self._thread.is_alive())}
 
-    # -------------------------------------------------------------- petla
+    # -------------------------------------------------------------- accept
     def _accept_loop(self):
         while self._running:
             try:
@@ -303,9 +505,9 @@ class SSHConsoleServer:
                 self.auth.account_login(principal, "start", rem_addr=addr[0])
             handler.event.wait(30)
             if handler.command:
-                self._exec(channel, principal, handler.command)
-            else:
-                self._shell(channel, principal, addr[0])
+                self._exec(channel, principal, handler.command, handler.term_size[0])
+                return
+            self._shell(channel, principal, addr[0], handler)
         except Exception as exc:
             self.logger.log("exception", "SSH %s: %s" % (addr[0], exc), "SSH")
         finally:
@@ -316,6 +518,35 @@ class SSHConsoleServer:
             except Exception:
                 pass
 
+    # -------------------------------------------------------------- status
+    def _status_text(self, principal, width):
+        parts = [_host_label(), "MPAGR %s" % _version()]
+        parts.append(principal.label() if principal else "anon")
+        try:
+            parts.append("sesje %s" % self.ctx.cache.count())
+        except Exception:
+            parts.append("sesje ?")
+        try:
+            age = self.ctx.cache.age()
+            parts.append("cache %s" % ("-" if age is None else "%ss" % age))
+        except Exception:
+            parts.append("cache ?")
+        try:
+            parts.append("jobs %s" % self.ctx.jobs.size())
+        except Exception:
+            parts.append("jobs ?")
+        try:
+            summary = getattr(self.ctx.ppp, "last_summary", None)
+            if summary:
+                parts.append(str(summary))
+        except Exception:
+            pass
+        text = " " + " | ".join(parts) + " "
+        limit = int(width or 120)
+        if len(text) > limit:
+            text = text[: max(0, limit - 1)] + "…"
+        return text.ljust(limit)
+
     # -------------------------------------------------------------- wykonanie
     def _make_shell(self, principal):
         from .shell import Shell
@@ -323,24 +554,33 @@ class SSHConsoleServer:
         shell.principal = principal
         return shell
 
-    def _run(self, shell, line):
-        """Wykonuje komende przez Shell; output z print() i logger.display()."""
+    def _run(self, shell, line, width=None):
+        """Wykonuje komende: print() + logger.display() w kolorach, szer. z PTY."""
         buffer = io.StringIO()
         logger = getattr(self.ctx, "logger", None)
-        previous = getattr(logger, "_console", None) if logger else None
+        previous_console = getattr(logger, "_console", None) if logger else None
+        previous_colors = getattr(logger, "colors", None) if logger else None
         attach = getattr(logger, "attach_console", None)
         with _CAPTURE_LOCK:
-            if callable(attach):
-                attach(buffer)
+            table.set_color_override(True)
+            table.set_width_override(width)
+            if logger is not None:
+                logger.colors = True
+                if callable(attach):
+                    attach(buffer)
             try:
                 with contextlib.redirect_stdout(buffer):
                     shell.execute(line)
             finally:
+                table.set_color_override(None)
+                table.set_width_override(None)
                 if logger is not None:
-                    logger._console = previous or sys.stdout
+                    logger._console = previous_console or sys.stdout
+                    if previous_colors is not None:
+                        logger.colors = previous_colors
         return buffer.getvalue().replace("\r\n", "\n").replace("\n", "\r\n")
 
-    def _exec(self, channel, principal, command):
+    def _exec(self, channel, principal, command, width):
         if not self.allow_exec:
             channel.sendall("exec zabroniony w konfiguracji\r\n")
             channel.close()
@@ -354,7 +594,7 @@ class SSHConsoleServer:
                     return
             except Exception:
                 pass
-        output = self._run(shell, command)
+        output = self._run(shell, command, width)
         if output:
             channel.sendall(output.encode())
         if principal is not None:
@@ -364,25 +604,50 @@ class SSHConsoleServer:
         channel.sendall(b"\r\n")
         channel.close()
 
-    def _shell(self, channel, principal, addr):
+    def _welcome(self, channel, principal, width):
+        who = principal.label() if principal else "-"
+        method = getattr(principal, "method", "-") if principal else "-"
+        role = getattr(principal, "role", "-") if principal else "-"
+        lines = [self.banner_text,
+                 "uzytkownik : %s (%s, rola: %s)" % (who, method, role),
+                 "help = komendy · Tab = dopelnianie · ↑↓ = historia · exit = wyjscie"]
+        table.set_color_override(True)
+        try:
+            text = table.banner(lines, width=width)
+        finally:
+            table.set_color_override(None)
+        channel.sendall(("\r\n" + text + "\r\n\r\n").encode())
+
+    def _shell(self, channel, principal, addr, handler):
         shell = self._make_shell(principal)
-        who = principal.label() if principal else "anon"
-        channel.sendall(("\r\n%s\r\nzalogowany jako: %s (%s)\r\n"
-                         "wpisz help; exit konczy sesje\r\n\r\n"
-                         % (self.banner_text, who,
-                            principal.method if principal else "-")).encode())
+        height = handler.term_size[1]
+        bar = StatusBar(channel, height, enabled=self.status_bar)
+        handler.bar = bar
+        handler.status_provider = lambda: self._status_text(principal,
+                                                            handler.term_size[0])
+        bar.setup()
+        self._welcome(channel, principal, handler.term_size[0])
+        bar.draw(handler.status_provider())
+
+        prompt = "%s@mpagr> " % (getattr(principal, "name", "mpagr")
+                                 if principal else "mpagr")
         history = []
         while True:
+            width = handler.term_size[0]
+            editor = LineEditor(channel, history, prompt, COMPLETIONS,
+                                redraw_cb=lambda: bar.draw(handler.status_provider()))
             try:
-                line = LineEditor(channel, history).read()
+                line = editor.read()
             except Exception:
                 break
             if line is None:
                 break
             if line == "\x03":
+                bar.draw(handler.status_provider())
                 continue
             line = line.strip()
             if not line:
+                bar.draw(handler.status_provider())
                 continue
             if line in ("exit", "quit"):
                 channel.sendall(b"bye\r\n")
@@ -397,14 +662,18 @@ class SSHConsoleServer:
                 except Exception:
                     allowed = True
                 if not allowed:
-                    channel.sendall("brak autoryzacji dla '%s'\r\n" % command)
+                    channel.sendall(("brak autoryzacji dla '%s'\r\n" % command).encode())
+                    bar.draw(handler.status_provider())
                     continue
-            output = self._run(shell, line)
+            output = self._run(shell, line, width)
             if output:
                 channel.sendall(output.encode())
             if principal is not None:
                 self.auth.account_command(principal, command,
                                           parts[1] if len(parts) > 1 else "")
+            bar.draw(handler.status_provider())
+
+        bar.teardown()
         if principal is not None:
             self.auth.account_login(principal, "stop", rem_addr=addr)
         try:
