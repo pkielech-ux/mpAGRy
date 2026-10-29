@@ -704,10 +704,17 @@ class Diagnostics:
 
     # ------------------------------------------------------------ terminate
     @staticmethod
+    @staticmethod
     def _method(method):
-        method = str(method or "radius").lower()
-        return "ssh" if method in ("ssh", "router", "cut") else "radius"
-
+        """auto | telnet | ssh | radius (domyslnie auto -> accel=telnet, huawei=ssh)."""
+        method = str(method or "auto").lower()
+        if method in ("ssh", "router", "cut"):
+            return "ssh"
+        if method in ("telnet", "accel"):
+            return "telnet"
+        if method in ("radius", "coa", "disconnect"):
+            return "radius"
+        return "auto"
     @staticmethod
     def _result_table(results):
         return _table("Wynik rozlaczenia",
@@ -716,63 +723,74 @@ class Diagnostics:
                         r.get("method"), r.get("status"), r.get("cut"), r.get("nas"),
                         _short(_action_error(r), 70)] for r in results])
 
-    def terminate(self, field="login", match=None, router=None, method="radius",
-                  force=False, dry_run=None, reason="diagnostics"):
+    def terminate(self, field="login", match=None, router=None, method="auto",
+                  force=False, dry_run=None, reason="diagnostics", **kwargs):
+        """Rozlaczanie sesji.
+
+        field=router -> MASOWO wszyscy klienci z routera (jedno logowanie telnet/SSH).
+        method=auto  -> telnet dla accel, ssh dla huawei (RADIUS nie jest domyslny).
+        """
         from .compare import Action
 
-        method = self._method(method)
         if not match:
             raise ValueError("brak kryterium (match)")
-
-        router_name = self.router_name(router)
+        method = self._method(method)
+        router_name = self.router_name(router) or router
         notes = []
         targets = self._match(field, match, router_name)
-        if not targets and router_name:
+        if not targets and router_name and field != "router":
             targets = self._match(field, match, None)
-            notes.append("filtr routera %s nie dal trafien - szukano globalnie" % router_name)
+            notes.append("filtr routera %s nie dal trafien - szukano globalnie"
+                         % router_name)
         if not targets:
-            return {"status": "not_found", "count": 0, "method": method, "results": [],
-                    "notes": notes, "show_count": True,
+            return {"status": "not_found", "count": 0, "method": method,
+                    "results": [], "notes": notes, "show_count": True,
                     "tables": [self._result_table([])],
                     "error": "brak sesji dla %s=%s%s"
-                             % (field, match, " (router %s)" % router_name if router_name else "")}
+                             % (field, match, " (router %s)" % router_name
+                                if router_name else "")}
         if len(targets) > self.max_targets and not force:
             return {"status": "blocked", "count": len(targets), "method": method,
                     "results": [], "notes": notes, "tables": [],
-                    "error": "%s sesji > limit %s - uzyj force" % (len(targets), self.max_targets)}
+                    "error": "%s sesji > limit %s - uzyj force"
+                             % (len(targets), self.max_targets)}
 
-        dry = (getattr(self.ctx, "cfg", {}) or {}).get("dry_run") if dry_run is None else bool(dry_run)
-        results = []
+        dry = ((getattr(self.ctx, "cfg", {}) or {}).get("dry_run")
+               if dry_run is None else bool(dry_run))
+        actions = []
         for session in targets:
             client = self._to_client(session)
-            record = {"login": client.username, "username": client.username,
-                      "ip": client.pppoe_ip, "router": client.router, "method": method}
-            if dry:
-                record.update(status="skipped", reason="dry_run")
-            elif method == "ssh":
-                record.update(self._terminate_ssh(client))
-            else:
-                action = Action("disconnect", client.username, client.pppoe_ip,
-                                client.router, reason)
-                try:
-                    result = self.ctx.executor.execute(action, force=True) or {}
-                except Exception as exc:
-                    result = {"status": "error", "error": "%s: %s" % (type(exc).__name__, exc)}
-                record.update(result)
-                record["login"] = record.get("login") or client.username
-                record["method"] = result.get("method") or method
-            level = "p2" if record.get("status") == "ok" else "e2"
+            actions.append(Action("disconnect", client.username, client.pppoe_ip,
+                                  client.router, reason))
+
+        executor = getattr(self.ctx, "executor", None)
+        if dry or executor is None:
+            results = [{"login": a.username, "username": a.username, "ip": a.ip,
+                        "router": a.router, "method": method,
+                        "status": "skipped", "reason": "dry_run" if dry else "brak executor"}
+                       for a in actions]
+        else:
+            results = executor.execute_all(actions, method=method, force=True) or []
+
+        routers_hit = sorted({a.router for r in results for a in actions
+                              if a.router})
+        logins = sorted({str(a.router) for a in actions})
+        if logins:
+            notes.append("routery: %s (jedno logowanie na router)"
+                         % ", ".join(logins))
+        for record in results:
+            level = "p2" if record.get("status") == "ok" else (
+                "e3" if record.get("status") in ("reported", "skipped") else "e2")
             self.logger.display(level, "terminate %s@%s via %s: %s%s"
-                                % (client.username, client.pppoe_ip, method,
+                                % (record.get("login") or record.get("username"),
+                                   record.get("ip"), record.get("method") or method,
                                    record.get("status"),
-                                   (" [%s]" % _action_error(record)) if _action_error(record) else ""),
-                                "DIAG")
-            results.append(record)
-
-        return {"status": "ok", "count": len(results), "method": method, "dry_run": dry,
-                "results": results, "notes": notes, "show_count": True,
+                                   (" [%s]" % _action_error(record))
+                                   if _action_error(record) else ""), "DIAG")
+        return {"status": "ok", "count": len(results), "method": method,
+                "dry_run": dry, "results": results, "notes": notes,
+                "show_count": True,
                 "tables": [self._result_table(results)]}
-
     def _terminate_ssh(self, client):
         try:
             router = self.ctx.routers.get(client.router) if self.ctx.routers else None

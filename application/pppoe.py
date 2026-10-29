@@ -91,7 +91,7 @@ class PPP:
     # ------------------------------------------------------------------ cl_actual
     def read_sessions(self):
         """Zwraca (clients, failed_router_names)."""
-        if self.source == "accel" or self.accel.get("enabled"):
+        if self.source == "accel":   # tylko lokalny accel-cmd (legacy); soft-routery ida przez RouterPool
             rows = self.read_sessions_accel()
             if rows is None:
                 return {}, ["accel"]

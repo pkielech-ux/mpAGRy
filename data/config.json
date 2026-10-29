@@ -62,8 +62,7 @@
     },
     "ui_port": 8443
   },
-
-"auth": {
+  "auth": {
     "enabled": true,
     "mode": "pam",
     "fallback_local": true,
@@ -72,7 +71,10 @@
       "isolated": true,
       "isolated_timeout": 15,
       "service": "mpagr",
-      "services": ["login", "common-auth"],
+      "services": [
+        "login",
+        "common-auth"
+      ],
       "role_map": {
         "mpagr-admin": "admin",
         "mpagr-noc": "noc",
@@ -82,15 +84,53 @@
         "sudo": "operator"
       },
       "default_role": "readonly",
-      "deny_users": ["nobody", "daemon", "bin", "sys"]
+      "deny_users": [
+        "nobody",
+        "daemon",
+        "bin",
+        "sys"
+      ]
     },
     "local_users": [
-      { "user": "admin",
+      {
+        "user": "admin",
         "password_sha256": "aa449ad867115b2c2a2010cbef922ade3aeaf2e7db2721177b94ac03deb1caaf",
-        "role": "admin", "team": "ops" }
+        "role": "admin",
+        "team": "ops"
+      }
     ]
   },
-
+  "accel": {
+    "enabled": true,
+    "port": 55200,
+    "host_template": "172.31.8.%s",
+    "username": null,
+    "password": null,
+    "timeout": 10,
+    "command_timeout": 60,
+    "mode": "monitor",
+    "terminate_prefer": "ifname",
+    "groups": {
+      "knu": [
+        30,
+        31,
+        32,
+        33,
+        35
+      ],
+      "opo": [
+        50,
+        51,
+        52,
+        53
+      ]
+    },
+    "overrides": {},
+    "ports": [
+      55200,
+      2001
+    ]
+  },
   "ssh": {
     "enabled": true,
     "host": "0.0.0.0",
@@ -100,12 +140,9 @@
     "allow_exec": true,
     "max_sessions": 10
   },
-
-
   "tacacs": {
     "enabled": false
   },
-
   "shell": {
     "history": "~/.mpagr_history",
     "vi_mode": false,
@@ -188,6 +225,10 @@
       "host": "localhost",
       "port": 2001,
       "binary": "/usr/bin/accel-cmd"
+    },
+    "disconnect": {
+      "method": "auto",
+      "batch_per_router": true
     }
   },
   "radius": {

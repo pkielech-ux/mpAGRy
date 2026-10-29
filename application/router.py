@@ -17,6 +17,7 @@ import time
 import paramiko
 
 from .client import ClientPPPoE
+from .accel import AccelRouter
 from .logger import Logger
 
 PROMPT_RE = re.compile(r"[\r\n][<\[][^\r\n<>\[\]]+[>\]]\s*$")
@@ -110,6 +111,9 @@ class Router:
         self._client = None
         self._chan = None
         self._lock = threading.RLock()
+        self.kind = "huawei"          # huawei | accel (ustawia pula)
+        self.group = "default"        # knu | opo | default
+        self.mode = "enforce"         # enforce | monitor
         self.last_error = None
         self.last_ok = None
         self.logger = logger or Logger()
@@ -377,59 +381,194 @@ class Router:
             result["error"] = " | ".join(lines[-2:]) or "brak odpowiedzi urządzenia"
         return result
 
+    def status(self):
+        """Status ujednolicony z AccelRouter (kind/group/mode + stan)."""
+        try:
+            alive = bool(self.alive())
+        except Exception:
+            alive = False
+        return {"name": self.name, "host": self.host, "port": self.port,
+                "kind": self.kind, "group": self.group, "mode": self.mode,
+                "enforce": self.mode != "monitor", "alive": alive,
+                "last_ok": self.last_ok, "last_error": self.last_error}
+
+    def terminate_batch(self, sessions, reason=""):
+        """Rozlaczenie po SSH (cut access-user); tryb monitor nic nie wysyla."""
+        results = []
+        if self.mode == "monitor":
+            for session in (sessions or []):
+                results.append(self._result(session, "reported", method="ssh",
+                                            reason="monitor: bez cut access-user"))
+            self.logger.display("e3", "tryb monitor - pomijam cut access-user (%d)"
+                                % len(sessions or []), self.name)
+            return results
+        for session in (sessions or []):
+            username = session.get("username")
+            if not username:
+                results.append(self._result(session, "error", method="ssh",
+                                            error="brak username"))
+                continue
+            try:
+                out = self.cut_access_user(username) or {}
+                results.append(self._result(session, out.get("status", "ok"),
+                                            method="ssh", output=out.get("output"),
+                                            error=out.get("error"),
+                                            cut=out.get("cut")))
+            except Exception as exc:
+                results.append(self._result(session, "error", method="ssh",
+                                            error="%s: %s"
+                                            % (type(exc).__name__, exc)))
+        return results
+
+    def _result(self, session, status, method="ssh", output=None, error=None,
+                reason=None, cut=None):
+        return {"login": session.get("username") or "",
+                "username": session.get("username") or "",
+                "ip": session.get("pppoe_ip") or "",
+                "iface": session.get("iface") or "",
+                "router": self.name, "router_kind": self.kind,
+                "router_group": self.group, "method": method,
+                "status": status, "output": output, "error": error,
+                "reason": reason, "cut": cut}
+
     def __repr__(self):
         return f"<Router {self.name} {self.host}:{self.port}>"
 
 
 class RouterPool:
+    """Pula routerow: huawei (SSH) + soft accel-ppp (telnet), grupy i tryby.
+
+    Zrodla:
+      1) "router": {"AGR34": {"type": "huawei", ...}}  - pelna kontrola
+      2) "accel":  {"groups": {"knu": [...], "opo": [...]}} -> agr<NN> na
+         172.31.8.<NN>:2001, domyslnie mode="monitor" (tylko raport).
+    """
+
     def __init__(self, config: dict, logger=None):
         self.logger = logger or Logger()
-        raw_exclude = ((config.get("pppoe") or {}).get("raw_exclude") or [])
         self.routers = []
-        for name, cfg in (config.get("router") or {}).items():
-            self.routers.append(Router.from_config(name, cfg or {}, self.logger, raw_exclude))
-        if not self.routers:
-            self.logger.display("e1", "brak routerów w config.json -> router", "ROUTER")
+        cfg = config or {}
+        raw_exclude = ((cfg.get("pppoe") or {}).get("raw_exclude") or [])
 
+        for name, entry in (cfg.get("router") or {}).items():
+            entry = dict(entry or {})
+            kind = str(entry.get("type") or "huawei").lower()
+            if kind == "accel":
+                entry.setdefault("mode",
+                                 (cfg.get("accel") or {}).get("mode") or "monitor")
+                self.routers.append(AccelRouter(name, entry, self.logger))
+                continue
+            router = Router.from_config(name, entry, self.logger, raw_exclude)
+            router.kind = "huawei"
+            router.group = str(entry.get("group") or "default").lower()
+            router.mode = str(entry.get("mode") or "enforce").lower()
+            self.routers.append(router)
+
+        accel_cfg = cfg.get("accel") or {}
+        if accel_cfg.get("enabled", False):
+            template = accel_cfg.get("host_template") or "172.31.8.%s"
+            alias = {"agr_knu_list": "knu", "agr_opo_list": "opo",
+                     "agr_knu_opo": "opo", "agr_knu": "knu", "agr_opo": "opo"}
+            known = {router.name for router in self.routers}
+            for group_name, numbers in (accel_cfg.get("groups") or {}).items():
+                group = alias.get(str(group_name).lower(), str(group_name).lower())
+                for number in (numbers or []):
+                    name = "agr%s" % number
+                    if name in known:
+                        continue
+                    entry = {
+                        "number": int(number),
+                        "host": template % number,
+                        "port": int(accel_cfg.get("port", 2001)),
+                        "username": accel_cfg.get("username"),
+                        "password": accel_cfg.get("password"),
+                        "timeout": accel_cfg.get("timeout", 10),
+                        "command_timeout": accel_cfg.get("command_timeout", 60),
+                        "terminate_prefer": accel_cfg.get("terminate_prefer", "ifname"),
+                        "raw_exclude": raw_exclude,
+                        "group": group,
+                        "mode": accel_cfg.get("mode", "monitor"),
+                    }
+                    entry.update((accel_cfg.get("overrides") or {}).get(name) or {})
+                    self.routers.append(AccelRouter(name, entry, self.logger))
+                    known.add(name)
+
+        if not self.routers:
+            self.logger.display("e1", "brak routerow w konfiguracji", "ROUTER")
+
+    # -------------------------------------------------------------- dostep
     def get(self, name):
         for router in self.routers:
             if router.name == name:
                 return router
         return None
+
+    def by_kind(self, kind):
+        return [r for r in self.routers if getattr(r, "kind", "") == kind]
+
+    def by_group(self, group):
+        wanted = str(group or "").lower()
+        return [r for r in self.routers
+                if str(getattr(r, "group", "")).lower() == wanted]
+
+    def names(self):
+        return [r.name for r in self.routers]
+
+    # -------------------------------------------------------------- odczyt
     def collect(self, client_cls=ClientPPPoE, ip6_network=None, only=None):
-        """Zwraca (clients, failed_router_names)."""
-        clients = {}
-        failed = []
+        clients, failed = {}, []
         for router in self.routers:
             if only and router.name not in only:
                 continue
             try:
                 part = router.read_clients(client_cls, ip6_network)
                 clients.update(part)
-                self.logger.display("2v", f"{len(part)} sesji PPPoE", router.name)
+                self.logger.display("2v", "%s sesji PPPoE [%s/%s]"
+                                    % (len(part), getattr(router, "group", "-"),
+                                       getattr(router, "mode", "-")), router.name)
             except Exception as exc:
                 failed.append(router.name)
                 router.last_error = str(exc)
-                self.logger.display("err", f"odczyt sesji: {exc}", router.name)
-                try:
-                    router.close()
-                except Exception:
-                    pass
+                self.logger.display("err", "odczyt sesji: %s" % exc, router.name)
+                if getattr(router, "kind", "") == "huawei":
+                    try:
+                        router.close()
+                    except Exception:
+                        pass
         return clients, failed
 
+    # -------------------------------------------------------------- status
     def status(self):
         result = []
         for router in self.routers:
+            getter = getattr(router, "status", None)
+            info = {}
+            if callable(getter):
+                try:
+                    info = getter() or {}
+                except Exception:
+                    info = {}
             result.append({
-                "name": router.name,
-                "host": router.host,
-                "port": router.port,
-                "alive": router.alive(),
-                "last_ok": router.last_ok,
-                "last_error": router.last_error,
+                "name": info.get("name", router.name),
+                "host": info.get("host", getattr(router, "host", "")),
+                "port": info.get("port", getattr(router, "port", "")),
+                "kind": info.get("kind", getattr(router, "kind", "huawei")),
+                "group": info.get("group", getattr(router, "group", "default")),
+                "mode": info.get("mode", getattr(router, "mode", "enforce")),
+                "enforce": info.get("enforce",
+                                    getattr(router, "mode", "enforce") != "monitor"),
+                "alive": bool(info.get("alive", False)),
+                "last_ok": info.get("last_ok", getattr(router, "last_ok", None)),
+                "last_error": info.get("last_error",
+                                       getattr(router, "last_error", None)),
             })
         return result
 
     def close(self):
         for router in self.routers:
-            router.close()
+            close = getattr(router, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass

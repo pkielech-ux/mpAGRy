@@ -171,6 +171,9 @@ class ClientPPPoE:
     firewall: list = field(default_factory=list)
     # pochodzenie
     router: str | None = None
+    router_kind: str | None = None       # huawei | accel
+    router_group: str | None = None      # knu | opo | default
+    router_mode: str | None = None       # enforce | monitor
     src: str | None = None
     raw: dict = field(default_factory=dict)
     db: dict = field(default_factory=dict)

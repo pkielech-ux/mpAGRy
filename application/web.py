@@ -101,6 +101,7 @@ const ICON={
   radius:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg>',
   ssh:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg>',
   diag:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  telnet:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v12H4z"/><path d="m7 21 3-4M17 21l-3-4"/><path d="m8 10 2 2-2 2M13 14h3"/></svg>',
   time:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>'
 };
 
@@ -209,6 +210,15 @@ async function drawCharts(el,stats){
   el.insertAdjacentHTML('afterbegin',html+'</div>');
 }
 
+function methodButtons(r){
+  const kind=(r.router_kind||'').toLowerCase();
+  const login=esc(r.username), ip=esc(r.pppoe_ip), rn=esc(r.router||'');
+  if(kind==='accel'){
+    return `<button class="icon r" data-act="term" data-login="${login}" data-ip="${ip}" data-method="telnet" title="terminate (telnet ${rn})">${ICON.telnet}</button>`;
+  }
+  return `<button class="icon s" data-act="term" data-login="${login}" data-ip="${ip}" data-method="ssh" title="cut access-user (SSH ${rn})">${ICON.ssh}</button>`;
+}
+
 /* ---------------- rozlaczanie ---------------- */
 const errText=x=>(x&&(x.error||x.reason||x.status))||'';
 function resultsHtml(res){
@@ -284,6 +294,22 @@ async function bulkTerminate(logins,btn){
     (failed?` <span class="err">błędy: ${failed}</span>`:''),failed?'err':'');
   runShow(null);
 }
+async function routerMassTerminate(btn){
+  const rn=($('#rw')&&$('#rw').value)||'';
+  if(!rn){ toast('<span class="warn">wybierz router w filtrze powyżej</span>','warn'); return; }
+  if(!confirm('Rozłączyć WSZYSTKICH klientów z '+rn+' (jedno logowanie)?')) return;
+  if(btn) btn.disabled=true;
+  try{
+    const res=await api('/diag/terminate',{method:'POST',
+      headers:{'content-type':'application/json'},
+      body:JSON.stringify({field:'router',match:rn,method:'auto',force:true})});
+    const rows=res.results||[];
+    const ok=rows.filter(r=>r.status==='ok'||r.status==='reported').length;
+    toast(`<b>${esc(rn)}:</b> ${ok}/${rows.length} OK <span class="dim">(metoda: ${esc(res.method||'-')})</span>`+
+      (res.error?`<pre class="warn">${esc(res.error)}</pre>`:''), rows.some(r=>r.status==='error')?'err':'');
+  }catch(e){ toast(`<span class="err">${esc(e.message)}</span>`,'err'); }
+  finally{ if(btn) btn.disabled=false; }
+}
 async function showAction(id){
   let data=null;
   try{ data=await api('/diag/action/'+encodeURIComponent(id)); }
@@ -339,7 +365,8 @@ function drawTimeline(data,el){
 /* ---------------- widoki ---------------- */
 const SESS_COLS=[['username','login'],['pppoe_ip','ip'],['pppoe_ip6','ip6 /64'],
   ['pppoe_ip6_dp','ip6 PD'],['user_group','User-Group'],['iface','iface'],['band','band'],
-  ['uptime_human','uptime'],['router','router'],['client_id','client_id'],['state','state']];
+  ['uptime_human','uptime'],['router','router'],['router_group','grupa'],
+  ['router_mode','tryb'],['client_id','client_id'],['state','state']];
 
 function routerOptions(){
   return '<select id="rw"><option value="">(wszystkie)</option>'+
@@ -357,10 +384,11 @@ const views={
       <input id="m" placeholder="fraza (puste = wszystkie)" size="26">${routerOptions()}
       <label class="dim"><input type="checkbox" id="auto"> auto 10 s</label>
       <button class="go">szukaj</button></form>
-      <div class="acts"><button class="danger" id="bulk" disabled>rozłącz zaznaczone (RADIUS)</button>
+      <div class="acts"><button class="danger" id="bulk" disabled>rozłącz zaznaczone</button><button class="danger" id="bulk-router" title="wszyscy klienci z routera - jedno logowanie">rozłącz cały router</button>
       <span class="dim" id="selinfo">zaznaczono: 0</span></div><div id="out"></div>`;
     $('#fsess').onsubmit=runShow;
     $('#bulk').onclick=function(){ bulkTerminate(selectedLogins(),this); };
+    $('#bulk-router').onclick=function(){ routerMassTerminate(this); };
     $('#auto').onchange=function(){
       if(window._sessTimer){ clearInterval(window._sessTimer); window._sessTimer=null; }
       if(this.checked) window._sessTimer=setInterval(()=>runShow(null),10000);
@@ -459,8 +487,7 @@ async function runShow(ev){
       const sel=checked.has(r.username)?' checked':'';
       html+=`<tr><td class="c"><input type="checkbox" class="chk" data-login="${esc(r.username)}"${sel}></td>`+
         SESS_COLS.map(c=>`<td>${esc(r[c[0]])}</td>`).join('')+
-        `<td class="c"><button class="icon r" data-act="term" data-login="${esc(r.username)}" data-method="radius" title="Disconnect RADIUS">${ICON.radius}</button>`+
-        `<button class="icon s" data-act="term" data-login="${esc(r.username)}" data-method="ssh" title="cut access-user">${ICON.ssh}</button>`+
+        `<td class="c">${methodButtons(r)}`+
         `<button class="icon" data-act="client" data-ident="${esc(r.username)}" title="diagnostyka">${ICON.diag}</button>`+
         `<button class="icon" data-act="timeline" data-ident="${esc(r.username)}" title="timeline">${ICON.time}</button></td></tr>`;
     });
