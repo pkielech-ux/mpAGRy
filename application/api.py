@@ -325,6 +325,14 @@ def create_app(app_ctx) -> FastAPI:
                 "jobs": [j.get("id") for j in jobs if j]}
 
     # -------------------------------------------------------------- NAT444
+    @api.post("/diag/refresh", dependencies=[write])
+    def diag_refresh(router: Optional[str] = None):
+        """Wymuszone odswiezenie cache sesji (wszystkie routery albo jeden)."""
+        try:
+            return app_ctx.diag_refresh(router)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
     @api.get("/nat444", dependencies=[read])
     def nat444(ip: str, days: Optional[int] = None, limit: int = Query(200, le=1000),
                active_only: bool = False):

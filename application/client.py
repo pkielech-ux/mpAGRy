@@ -1,11 +1,9 @@
-"""Model sesji PPPoE: pelne dane z routera (raw) + bazy (db) + NAT + realtime.
+"""Model sesji PPPoE: dane z routera (raw) + bazy (db) + NAT + realtime.
 
 Konwencje:
-  band   - kanonicznie "down/up" w kbps
-  rates  - {'ipv4_inbound': kbps, 'ipv4_outbound': kbps,
-            'ipv6_inbound': kbps, 'ipv6_outbound': kbps}
-           inbound  = ruch DO klienta  = nasz DOWNLOAD (tx)
-           outbound = ruch OD klienta  = nasz UPLOAD   (rx)
+  band     - kanonicznie "down/up" w kbps
+  uptime   - ZAWSZE sekundy (accel: "58.12:41:32" -> 58*86400+12:41:32)
+  rates    - {'ipv4_inbound': kbps, ...}; inbound = download (tx), outbound = upload (rx)
 """
 from __future__ import annotations
 
@@ -14,8 +12,7 @@ import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 
-# 1 "kbyte" z display access-user -> bajty (Huawei liczy 1 kbyte = 1024 B);
-# jesli chcesz 1000 B: export MPAGR_KILOBYTE_BYTES=1000
+# 1 "kbyte" z display access-user -> bajty (Huawei liczy 1 kbyte = 1024 B)
 KILOBYTE_BYTES = int(os.environ.get("MPAGR_KILOBYTE_BYTES", "1024") or 1024)
 REALTIME_RE = re.compile(r"^(ipv4|ipv6)\s+realtime\s+speed\s+(inbound|outbound)$", re.I)
 FIRST_INT_RE = re.compile(r"^\s*(\d+)")
@@ -29,8 +26,7 @@ PARAM_ALIASES = {
                     "Time Remained(s)", "Time remained (s)"),
 }
 
-_TIME_UNITS = (("day", 86400), ("hour", 3600), ("hr", 3600),
-               ("min", 60), ("sec", 1))
+_TIME_UNITS = (("day", 86400), ("hour", 3600), ("hr", 3600), ("min", 60), ("sec", 1))
 
 
 # ------------------------------------------------------------------ formatowanie
@@ -52,7 +48,7 @@ def human_duration(seconds):
 
 
 def human_duration_long(seconds):
-    """1008 -> '16 min 48 s', 90061 -> '1 d 1 h 1 min 1 s'."""
+    """1008 -> '16 min 48 s'."""
     if seconds is None:
         return None
     try:
@@ -89,17 +85,17 @@ def human_bytes(value):
 
 
 def first_int(value):
-    """'7440 kbyte/min' -> 7440; '1008(s)' -> 1008; None gdy brak liczby."""
+    """'7440 kbyte/min' -> 7440; '1008(s)' -> 1008."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return int(value)
     match = FIRST_INT_RE.match(str(value))
-    return int(match.group(1)) if match else None
+    return int(match.group()) if match else None
 
 
 def kbyte_per_min_to_kbps(value, kbyte_bytes=KILOBYTE_BYTES):
-    """'7440 kbyte/min' -> kbps (x1024 B x8 bit / 60 s / 1000)."""
+    """'7440 kbyte/min' -> kbps (x1024 B x8 / 60 s / 1000)."""
     number = first_int(value)
     if number is None:
         return None
@@ -107,7 +103,6 @@ def kbyte_per_min_to_kbps(value, kbyte_bytes=KILOBYTE_BYTES):
 
 
 def clean_value(value):
-    """Usuwa dopisek '(Radius)' i zamienia '-'/'' na None."""
     if value is None:
         return None
     text = SUFFIX_RE.sub("", str(value)).strip()
@@ -115,7 +110,7 @@ def clean_value(value):
 
 
 def parse_time_limit(value):
-    """'1200 second(Radius)' -> (1200, 'Radius'); '30 minute' -> (1800, None)."""
+    """'1200 second(Radius)' -> (1200, 'Radius')."""
     if value is None or value == "":
         return None, None
     text = str(value).strip()
@@ -146,7 +141,7 @@ class ClientPPPoE:
     pppoe_ip6_dp: str | None = None
     mac: str = ""
     iface: str = ""
-    user_group: str | None = None          # User-Group z routera
+    user_group: str | None = None
     # QoS: KANONICZNIE "down/up" w kbps
     band: str | None = None
     # stan
@@ -154,26 +149,26 @@ class ClientPPPoE:
     started: bool | None = None
     canceled: bool | None = None
     renounced: bool | None = None
-    # liczniki
+    # liczniki (bajty / pakiety)
     rx_bytes: int = 0
     tx_bytes: int = 0
     rx_pkts: int = 0
     tx_pkts: int = 0
-    uptime: int | None = None
-    # limit czasu sesji (jesli ustawiony)
-    time_limit: int | None = None          # sekundy
-    time_limit_src: str | None = None      # np. 'Radius'
-    time_remain: int | None = None         # sekundy pozostale
-    # realtime (kbps) z display access-user
+    uptime: int | None = None                  # ZAWSZE sekundy
+    # limit czasu sesji
+    time_limit: int | None = None
+    time_limit_src: str | None = None
+    time_remain: int | None = None
+    # realtime (kbps)
     rates: dict = field(default_factory=dict)
     # opis
     description: str | None = None
     firewall: list = field(default_factory=list)
     # pochodzenie
     router: str | None = None
-    router_kind: str | None = None       # huawei | accel
-    router_group: str | None = None      # knu | opo | default
-    router_mode: str | None = None       # enforce | monitor
+    router_kind: str | None = None             # huawei | accel
+    router_group: str | None = None            # knu | opo | default
+    router_mode: str | None = None             # enforce | monitor
     src: str | None = None
     raw: dict = field(default_factory=dict)
     db: dict = field(default_factory=dict)
@@ -182,7 +177,7 @@ class ClientPPPoE:
     collected_at: float | None = None
     seen_at: float | None = None
 
-    # -------------------------------------------------------------- napelnianie
+    # -------------------------------------------------------------- router
     def apply_huawei_params(self, params, kbyte_bytes=KILOBYTE_BYTES):
         """Uzupelnia User-Group, limit czasu i realtime z display access-user."""
         if not params:
@@ -207,6 +202,46 @@ class ClientPPPoE:
                                       match.group(2).lower())] = kbps
         return self
 
+    # -------------------------------------------------------------- baza danych
+    def merge_db(self, other):
+        """Uzupelnia braki danymi z bazy (ISAS/MMS) - MUTUJE self.
+
+        Wypelnia: client_id, description, band, started oraz self.db
+        (uzywane przez client show: 'band (baza)', abonent, itd.).
+        """
+        if other is None:
+            return self
+        if self.client_id is None:
+            self.client_id = getattr(other, "client_id", None)
+        if not self.description:
+            self.description = getattr(other, "description", None)
+        if not self.band:
+            self.band = getattr(other, "band", None)
+        if self.started is None:
+            self.started = getattr(other, "started", None)
+
+        merged = dict(self.db or {})
+        for key in ("id", "client_id", "username", "description", "band",
+                    "started", "src"):
+            value = getattr(other, key, None)
+            if value is not None:
+                merged[key] = value
+        merged.setdefault("src", getattr(other, "src", None))
+        previous_customer = (self.db or {}).get("customer")
+        if previous_customer and "customer" not in merged:
+            merged["customer"] = previous_customer
+        self.db = merged
+        return self
+
+    def merge_customer(self, customer):
+        """Dane abonenta z ISAS (nazwa, adres, client_code)."""
+        if not customer:
+            return self
+        data = dict(self.db or {})
+        data["customer"] = customer
+        self.db = data
+        return self
+
     # -------------------------------------------------------------- predkosci
     def rate(self, family="ipv4", direction="inbound"):
         return self.rates.get("%s_%s" % (family, direction))
@@ -220,7 +255,6 @@ class ClientPPPoE:
         return (self.rate("ipv4", "outbound") or 0) + (self.rate("ipv6", "outbound") or 0)
 
     def rate_text(self, family=None):
-        """'down 1016 / up 20759 kbps' (dla rodziny) lub suma v4+v6."""
         if family:
             down = self.rate(family, "inbound")
             up = self.rate(family, "outbound")
@@ -232,7 +266,6 @@ class ClientPPPoE:
         return "down %s / up %s kbps" % (self.download_kbps, self.upload_kbps)
 
     def band_pair(self):
-        """'100000/50000' -> (100000, 50000) = (down, up)."""
         if not self.band:
             return None, None
         try:
@@ -246,6 +279,17 @@ class ClientPPPoE:
         if down is None and up is None:
             return "-"
         return "%s/%s kbps" % (down, up)
+
+    def db_band(self):
+        """Predkosc z bazy (band (baza)) jako 'down/up kbps'."""
+        value = (self.db or {}).get("band") or None
+        if not value:
+            return "-"
+        try:
+            down, up = str(value).split("/")[:2]
+            return "%s/%s kbps" % (int(float(down)), int(float(up)))
+        except (ValueError, AttributeError):
+            return str(value)
 
     # -------------------------------------------------------------- czas
     def time_limit_text(self):
@@ -272,15 +316,16 @@ class ClientPPPoE:
             return "-"
         return "%s s = %s" % (used, human_duration_long(used))
 
-    # -------------------------------------------------------------- rozne
     def uptime_human(self):
         return human_duration(self.uptime)
 
     def connected_at(self):
         if not self.uptime:
             return None
-        return (datetime.now() - timedelta(seconds=int(self.uptime))).strftime("%Y-%m-%d %H:%M:%S")
+        return (datetime.now() - timedelta(seconds=int(self.uptime))
+                ).strftime("%Y-%m-%d %H:%M:%S")
 
+    # -------------------------------------------------------------- NAT
     def nat_active(self):
         active = [n for n in self.nat444 if n.get("active")]
         if not active:
@@ -310,7 +355,8 @@ class ClientPPPoE:
         return cls(**{k: v for k, v in (data or {}).items() if k in known})
 
     def short(self):
-        return "%s@%s band=%s src=%s" % (self.username, self.pppoe_ip, self.band, self.src)
+        return "%s@%s band=%s src=%s" % (self.username, self.pppoe_ip, self.band,
+                                         self.src)
 
     def __repr__(self):
         return "<ClientPPPoE %s>" % self.short()
@@ -318,7 +364,6 @@ class ClientPPPoE:
 
 # ------------------------------------------------------------------ pomocnicze
 def _pick(params, names):
-    """Pierwsza niepusta wartosc parametru (dokladna nazwa lub bez wielkosci liter)."""
     if not params:
         return None
     for name in names:

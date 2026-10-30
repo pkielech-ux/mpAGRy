@@ -77,6 +77,7 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
     <button data-t="terminate">terminate</button><button data-t="logs">logs</button>
     <button data-t="log">log</button>
   </nav>
+  <button class="ghost" id="btn-refresh" title="wymus odczyt z routerow">odśwież cache</button>
   <span class="status" id="hdr-status"></span>
   <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
     <span class="status" id="who"></span>
@@ -719,6 +720,18 @@ $('#login-form').onsubmit=async ev=>{
   }catch(e){ $('#lerr').textContent=e.message; }
   finally{ if(btn) btn.disabled=false; }
 };
+$('#btn-refresh').onclick=async function(){
+  const btn=this; const label=btn.textContent; btn.disabled=true; btn.textContent='…';
+  try{
+    const d=await api('/diag/refresh',{method:'POST'});
+    const count=(d&&d.count)||0;
+    toast(`<b>cache odświeżony:</b> ${count} sesji`);
+    refreshStatus();
+    if(CURRENT_VIEW==='sessions'||CURRENT_VIEW==='stats') switchView(CURRENT_VIEW);
+  }catch(e){ toast(`<span class="err">${esc(e.message)}</span>`,'err'); }
+  finally{ btn.disabled=false; btn.textContent=label; }
+};
+
 $('#logout').onclick=async()=>{
   try{ await api('/ui/logout',{method:'POST'}); }catch(e){}
   if(window._statusTimer) clearInterval(window._statusTimer);

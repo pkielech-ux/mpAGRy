@@ -129,7 +129,8 @@
     "ports": [
       55200,
       2001
-    ]
+    ],
+    "monitor_interval": 300
   },
   "ssh": {
     "enabled": true,

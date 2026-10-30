@@ -114,6 +114,8 @@ class Router:
         self.kind = "huawei"          # huawei | accel (ustawia pula)
         self.group = "default"        # knu | opo | default
         self.mode = "enforce"         # enforce | monitor
+        self.poll_interval = 0
+        self.last_poll = 0.0
         self.last_error = None
         self.last_ok = None
         self.logger = logger or Logger()
@@ -381,6 +383,13 @@ class Router:
             result["error"] = " | ".join(lines[-2:]) or "brak odpowiedzi urządzenia"
         return result
 
+    def due(self, now=None):
+        """Czy odpytywac router (monitor moze miec dluzszy poll_interval)."""
+        if self.poll_interval <= 0:
+            return True
+        now = time.time() if now is None else float(now)
+        return (now - (self.last_poll or 0.0)) >= self.poll_interval
+
     def status(self):
         """Status ujednolicony z AccelRouter (kind/group/mode + stan)."""
         try:
@@ -438,15 +447,14 @@ class Router:
 class RouterPool:
     """Pula routerow: huawei (SSH) + soft accel-ppp (telnet), grupy i tryby.
 
-    Zrodla:
-      1) "router": {"AGR34": {"type": "huawei", ...}}  - pelna kontrola
-      2) "accel":  {"groups": {"knu": [...], "opo": [...]}} -> agr<NN> na
-         172.31.8.<NN>:2001, domyslnie mode="monitor" (tylko raport).
+    Routery z poll_interval > 0 (np. accel w trybie monitor) nie sa odpytywane
+    w kazdym cyklu - ich ostatnie sesje zostaja w cache (bez falszywych "missing").
     """
 
     def __init__(self, config: dict, logger=None):
         self.logger = logger or Logger()
         self.routers = []
+        self._last = {}
         cfg = config or {}
         raw_exclude = ((cfg.get("pppoe") or {}).get("raw_exclude") or [])
 
@@ -462,6 +470,7 @@ class RouterPool:
             router.kind = "huawei"
             router.group = str(entry.get("group") or "default").lower()
             router.mode = str(entry.get("mode") or "enforce").lower()
+            router.poll_interval = int(entry.get("poll_interval") or 0)
             self.routers.append(router)
 
         accel_cfg = cfg.get("accel") or {}
@@ -476,10 +485,13 @@ class RouterPool:
                     name = "agr%s" % number
                     if name in known:
                         continue
+                    mode = accel_cfg.get("mode", "monitor")
+                    monitor_interval = int(accel_cfg.get("monitor_interval") or 0)
                     entry = {
                         "number": int(number),
                         "host": template % number,
-                        "port": int(accel_cfg.get("port", 2001)),
+                        "port": int(accel_cfg.get("port", 55200)),
+                        "ports": accel_cfg.get("ports"),
                         "username": accel_cfg.get("username"),
                         "password": accel_cfg.get("password"),
                         "timeout": accel_cfg.get("timeout", 10),
@@ -487,7 +499,9 @@ class RouterPool:
                         "terminate_prefer": accel_cfg.get("terminate_prefer", "ifname"),
                         "raw_exclude": raw_exclude,
                         "group": group,
-                        "mode": accel_cfg.get("mode", "monitor"),
+                        "mode": mode,
+                        "poll_interval": (monitor_interval
+                                          if str(mode).lower() == "monitor" else 0),
                     }
                     entry.update((accel_cfg.get("overrides") or {}).get(name) or {})
                     self.routers.append(AccelRouter(name, entry, self.logger))
@@ -515,13 +529,31 @@ class RouterPool:
         return [r.name for r in self.routers]
 
     # -------------------------------------------------------------- odczyt
-    def collect(self, client_cls=ClientPPPoE, ip6_network=None, only=None):
-        clients, failed = {}, []
+    def collect(self, client_cls=ClientPPPoE, ip6_network=None, only=None,
+                force=False):
+        """Sesje ze wszystkich routerow; niektore moga byc pomijane (due())."""
+        clients, failed, skipped = {}, [], []
+        now = time.time()
         for router in self.routers:
             if only and router.name not in only:
                 continue
+            due = True
+            if not force:
+                checker = getattr(router, "due", None)
+                if callable(checker):
+                    due = checker(now)
+            if not due:
+                cached = self._last.get(router.name) or {}
+                clients.update(cached)
+                skipped.append(router.name)
+                self.logger.display("2v", "odpytywanie pominięte (interwał %ss), "
+                                          "sesje z cache: %s"
+                                    % (getattr(router, "poll_interval", 0),
+                                       len(cached)), router.name)
+                continue
             try:
                 part = router.read_clients(client_cls, ip6_network)
+                self._last[router.name] = part
                 clients.update(part)
                 self.logger.display("2v", "%s sesji PPPoE [%s/%s]"
                                     % (len(part), getattr(router, "group", "-"),
@@ -530,12 +562,21 @@ class RouterPool:
                 failed.append(router.name)
                 router.last_error = str(exc)
                 self.logger.display("err", "odczyt sesji: %s" % exc, router.name)
+                cached = self._last.get(router.name) or {}
+                clients.update(cached)
                 if getattr(router, "kind", "") == "huawei":
                     try:
                         router.close()
                     except Exception:
                         pass
+        if skipped:
+            self.logger.display("2v", "routery pominięte w tym cyklu: %s"
+                                % ", ".join(skipped), "ROUTER")
         return clients, failed
+
+    def poll_all(self, client_cls=ClientPPPoE, ip6_network=None):
+        """Wymuszone odpytywanie wszystkich (przycisk 'odswiez cache')."""
+        return self.collect(client_cls, ip6_network, force=True)
 
     # -------------------------------------------------------------- status
     def status(self):
@@ -561,6 +602,10 @@ class RouterPool:
                 "last_ok": info.get("last_ok", getattr(router, "last_ok", None)),
                 "last_error": info.get("last_error",
                                        getattr(router, "last_error", None)),
+                "poll_interval": info.get("poll_interval",
+                                          getattr(router, "poll_interval", 0)),
+                "last_poll": info.get("last_poll",
+                                      getattr(router, "last_poll", 0)),
             })
         return result
 

@@ -1,20 +1,20 @@
 """Soft-routery accel-ppp: klient telnet + router w modelu MPAGR.
 
-v22 (na podstawie realnego CLI):
-  * port domyslny **55200** + lista ports (fallback 2001), auto-wykrywanie
-    <- telnet 172.31.8.30 55200 -> "accel-ppp version 3e30d9b", prompt "accel-ppp-AGR30#"
-  * brak logowania: brak promptu login:/password: nie jest bledem
-  * komendy wysylane z CRLF, automatyczne "y" przy "[y/n]" (terminate potwierdza)
-  * parsowanie "show sessions" po naglowku LUB pozycyjnie (13/12/11/10/9 pol)
-  * CLI: python3 -m application.accel --probe HOST [--dump] [--port 55200]
+v23:
+  * uptime accel "58.12:41:32" (= 58 dni 12:41:32) -> sekundy; obsluguje tez
+    "12:41:32", "1d 02:03:04", "3600"
+  * liczniki z pol *-raw: rx-bytes-raw / tx-bytes-raw (fallback: rx-bytes,
+    tx-bytes, rx_bytes, tx_bytes)
+  * port CLI domyslnie 55200 (+ fallback 2001), brak logowania tolerowany
+  * poll_interval / due(): routery w trybie monitor moga byc odpytywane rzadziej
+  * parser "show sessions" po naglowku LUB pozycyjnie
 
-Bezpieczenstwo: router w trybie "monitor" NIGDY nie wysyla terminate.
+CLI: python3 -m application.accel --probe HOST [--dump] [--port 55200]
 """
 from __future__ import annotations
 
 import argparse
 import ipaddress
-import os
 import re
 import socket
 import sys
@@ -44,9 +44,14 @@ FIELD_ALIASES = {
     "delegated-ipv6-prefix": "ip6_dp", "delegatedipv6prefix": "ip6_dp",
     "rate-limit": "band", "rate_limit": "band", "rate": "band",
     "state": "state", "uptime": "uptime", "type": "type", "sid": "sid",
+    # liczniki: surowe maja priorytet
+    "rx-bytes-raw": "rx_bytes_raw", "tx-bytes-raw": "tx_bytes_raw",
+    "rx_bytes_raw": "rx_bytes_raw", "tx_bytes_raw": "tx_bytes_raw",
+    "rx-octets-raw": "rx_bytes_raw", "tx-octets-raw": "tx_bytes_raw",
     "rx-bytes": "rx_bytes", "tx-bytes": "tx_bytes", "rx_bytes": "rx_bytes",
-    "tx_bytes": "tx_bytes", "rx-pkts": "rx_pkts", "tx-pkts": "tx_pkts",
-    "rx_packets": "rx_pkts", "tx_packets": "tx_pkts", "comp": "comp",
+    "tx_bytes": "tx_bytes",
+    "rx-pkts": "rx_pkts", "tx-pkts": "tx_pkts", "rx_packets": "rx_pkts",
+    "tx_packets": "tx_pkts", "comp": "comp",
 }
 
 
@@ -56,7 +61,6 @@ class AccelError(Exception):
 
 
 def strip_telnet(data: bytes) -> bytes:
-    """Usuwa negocjacje telnetu (IAC ...)."""
     out = bytearray()
     index, size = 0, len(data)
     while index < size:
@@ -106,7 +110,6 @@ def norm4(value):
 
 
 def parse_rate(value):
-    """'100000/50000' / '100000/50000 kbit/s' -> '100000/50000' (down/up)."""
     numbers = re.findall(r"\d+", str(value or ""))
     if len(numbers) >= 2:
         return "%s/%s" % (numbers[0], numbers[1])
@@ -116,37 +119,90 @@ def parse_rate(value):
 
 
 def parse_uptime(value):
-    """'01:02:03' / '1d 01:02:03' / '3600' -> sekundy."""
+    """accel: '58.12:41:32' = 58 dni 12h 41m 32s -> sekundy.
+
+    Obslugiwane warianty: '58.12:41:32', '12:41:32', '1d 02:03:04', '3600',
+    '1 day, 2:03:04', '00:01:11'.
+    """
     text = str(value or "").strip()
-    if not text or text == "-":
+    if not text or text in ("-", "n/a", "unknown"):
         return None
-    days = 0
-    match = re.search(r"(\d+)\s*d", text)
+
+    # 58.12:41:32  (DD.HH:MM:SS)
+    match = re.match(r"^(\d+)\.(\d{1,2}):(\d{1,2}):(\d{1,2})$", text)
     if match:
-        days = int(match.group(1))
-        text = text[match.end():].strip()
-    parts = [p for p in text.replace(",", ":").split(":") if p.strip()]
-    try:
-        numbers = [int(p) for p in parts if p.strip().isdigit()]
-    except ValueError:
-        return None
-    if len(numbers) == 3:
-        return days * 86400 + numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
-    if len(numbers) == 2:
-        return days * 86400 + numbers[0] * 60 + numbers[1]
-    if len(numbers) == 1:
-        return days * 86400 + numbers[0]
+        days, hours, minutes, seconds = (int(x) for x in match.groups())
+        return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+    # 1 day, 02:03:04 / 1d 02:03:04
+    match = re.match(r"^(\d+)\s*d(?:ay)?s?[, ]\s*(\d{1,2}):(\d{1,2}):(\d{1,2})$",
+                     text, re.I)
+    if match:
+        days, hours, minutes, seconds = (int(x) for x in match.groups())
+        return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+    # HH:MM:SS (godziny moga przekraczac 24)
+    match = re.match(r"^(\d{1,4}):(\d{1,2}):(\d{1,2})$", text)
+    if match:
+        hours, minutes, seconds = (int(x) for x in match.groups())
+        return hours * 3600 + minutes * 60 + seconds
+
+    # MM:SS
+    match = re.match(r"^(\d{1,4}):(\d{1,2})$", text)
+    if match:
+        minutes, seconds = (int(x) for x in match.groups())
+        return minutes * 60 + seconds
+
+    # czyste sekundy
+    match = re.match(r"^(\d+)$", text)
+    if match:
+        return int(match.group(1))
     return None
 
 
 def _number(value):
-    match = re.search(r"\d+", str(value or ""))
+    """'12345678' / '12 345' / '1.2G' -> int (0 gdy brak)."""
+    text = str(value or "").replace(" ", "")
+    match = re.search(r"\d+", text)
     return int(match.group()) if match else 0
 
 
+def _raw_counter(row, raw_key, plain_key):
+    """Czyta licznik raw z aliasami myślnik/podkreślenie i różną wielkością liter."""
+    row = row or {}
+
+    def canonical(name):
+        return str(name).strip().lower().replace("-", "_").replace(" ", "_")
+
+    values = {}
+    for key, value in row.items():
+        values.setdefault(canonical(key), value)
+
+    raw_value = values.get(canonical(raw_key))
+    plain_value = values.get(canonical(plain_key))
+
+    for value in (raw_value, plain_value):
+        if value is None:
+            continue
+
+        text = str(value).strip().replace(" ", "")
+        if text.lower() in ("", "-", "none", "n/a", "null"):
+            continue
+
+        # Typowe wartości liczników: 1234567, 1,234,567 lub 0x...
+        try:
+            return int(text, 0)
+        except ValueError:
+            pass
+
+        # Fallback dla wartości z opisem/jednostką.
+        match = re.search(r"\d+", text)
+        if match:
+            return int(match.group())
+
+    return 0
 # ------------------------------------------------------------------ parser
 def parse_sessions(text):
-    """Tekst 'show sessions' -> lista dict (klucze znormalizowane)."""
     rows = []
     header = None
     for raw in (text or "").splitlines():
@@ -173,40 +229,36 @@ def _parse_positional(cells):
     count = len(cells)
     if not cells:
         return None
-    first = cells[0].lower()
-    if not first.startswith(("ppp", "ipoe", "if", "tun", "l2tp")):
+    if not cells[0].lower().startswith(("ppp", "ipoe", "if", "tun", "l2tp")):
         return None
     if count >= 13:
         keys = ["ifname", "username", "mac", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes", "tx_bytes", "rx_pkts", "tx_pkts", "uptime"]
+                "rx_bytes_raw", "tx_bytes_raw", "rx_pkts", "tx_pkts", "uptime"]
     elif count == 12:
         keys = ["ifname", "username", "mac", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes", "tx_bytes", "rx_pkts", "uptime"]
+                "rx_bytes_raw", "tx_bytes_raw", "rx_pkts", "uptime"]
     elif count == 11:
         keys = ["ifname", "username", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes", "tx_bytes", "rx_pkts", "uptime"]
+                "rx_bytes_raw", "tx_bytes_raw", "rx_pkts", "uptime"]
     elif count == 10:
         keys = ["ifname", "username", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes", "tx_bytes", "uptime"]
+                "rx_bytes_raw", "tx_bytes_raw", "uptime"]
     elif count == 9:
-        keys = ["ifname", "username", "ip", "band", "state", "rx_bytes", "tx_bytes",
-                "rx_pkts", "uptime"]
+        keys = ["ifname", "username", "ip", "band", "state", "rx_bytes_raw",
+                "tx_bytes_raw", "rx_pkts", "uptime"]
     elif count == 8:
-        keys = ["ifname", "username", "ip", "band", "state", "rx_bytes", "tx_bytes",
-                "uptime"]
+        keys = ["ifname", "username", "ip", "band", "state", "rx_bytes_raw",
+                "tx_bytes_raw", "uptime"]
     else:
         keys = ["ifname", "username", "ip", "band", "uptime"][:count]
     return dict(zip(keys, cells))
 
 
-# ------------------------------------------------------------------ klient telnet
+# ------------------------------------------------------------------ klient
 class AccelClient:
-    """Jedno polaczenie = jedna sesja CLI (dowolna liczba komend)."""
-
     def __init__(self, host, port=None, ports=None, username=None, password=None,
                  timeout=10.0, command_timeout=60.0, logger=None, name="accel"):
         self.host = host
-        self.port = int(port) if port else None
         candidates = []
         if ports:
             candidates.extend(int(p) for p in ports)
@@ -215,6 +267,7 @@ class AccelClient:
         if not candidates:
             candidates = list(DEFAULT_PORTS)
         self.ports = list(dict.fromkeys(candidates))
+        self.port = self.ports[0]
         self.username = username or None
         self.password = password or None
         self.timeout = float(timeout)
@@ -230,7 +283,6 @@ class AccelClient:
         if self.logger:
             self.logger.display(level, "%s %s" % (self.name, text), "ACCEL")
 
-    # ------------------------------------------------ polaczenie
     def connect(self):
         errors = []
         for port in self.ports:
@@ -258,7 +310,6 @@ class AccelClient:
                     self._send(self.password or "")
                     step = self._read(self.timeout)
                 self.banner += "\n" + (step or "").strip()
-            self._log("2v", "polaczono (port %s, prompt %r)" % (self.port, self.prompt))
             return self
         raise AccelError("brak polaczenia: " + "; ".join(errors or ["?"]))
 
@@ -284,7 +335,6 @@ class AccelClient:
     def __exit__(self, *exc):
         self.close()
 
-    # ------------------------------------------------ IO
     def _send(self, line):
         try:
             self._sock.sendall((line + "\r\n").encode("utf-8", "replace"))
@@ -340,7 +390,6 @@ class AccelClient:
             raw += self._read(timeout or self.command_timeout)
         return self._strip_echo(raw, line)
 
-    # ------------------------------------------------ komendy
     def show_sessions(self, verbose=False):
         return self.command("show sessions" + (" -v" if verbose else ""))
 
@@ -395,12 +444,21 @@ class AccelRouter:
         self.terminate_prefer = str(self.cfg.get("terminate_prefer") or "ifname")
         self.max_batch = int(self.cfg.get("max_batch", 5000))
         self.raw_exclude = set(self.cfg.get("raw_exclude") or ())
+        self.poll_interval = int(self.cfg.get("poll_interval") or 0)
+        self.last_poll = 0.0
         self.last_ok = None
         self.last_error = None
 
     @property
     def enforce(self):
         return self.mode != "monitor"
+
+    def due(self, now=None):
+        """Czy teraz odpytywac router (monitor moze miec dluzszy interwal)."""
+        if self.poll_interval <= 0:
+            return True
+        now = time.time() if now is None else float(now)
+        return (now - (self.last_poll or 0.0)) >= self.poll_interval
 
     def __repr__(self):
         return "<AccelRouter %s %s:%s %s/%s>" % (self.name, self.host, self.port,
@@ -440,11 +498,12 @@ class AccelRouter:
             tmp.band = parse_rate(row.get("band"))
             tmp.state = state or "active"
             tmp.started = tmp.band != "64/64"
-            tmp.rx_bytes = _number(row.get("rx_bytes"))
-            tmp.tx_bytes = _number(row.get("tx_bytes"))
+            # liczniki: *-raw maja priorytet
+            tmp.rx_bytes = _raw_counter(row, "rx_bytes_raw", "rx_bytes")
+            tmp.tx_bytes = _raw_counter(row, "tx_bytes_raw", "tx_bytes")
             tmp.rx_pkts = _number(row.get("rx_pkts"))
             tmp.tx_pkts = _number(row.get("tx_pkts"))
-            tmp.uptime = parse_uptime(row.get("uptime"))
+            tmp.uptime = parse_uptime(row.get("uptime"))       # ZAWSZE sekundy
             tmp.router = self.name
             tmp.router_kind = self.kind
             tmp.router_group = self.group
@@ -453,11 +512,13 @@ class AccelRouter:
             raw = dict(row)
             raw["_router"] = self.name
             raw["_port"] = self.port
+            raw["_uptime_seconds"] = tmp.uptime
             raw["_collected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             tmp.raw = {k: v for k, v in raw.items() if k not in self.raw_exclude}
             tmp.collected_at = time.time()
             clients[tmp.pppoe_ip] = tmp
         self.last_ok = time.time()
+        self.last_poll = time.time()
         self.last_error = None
         return clients
 
@@ -533,7 +594,9 @@ class AccelRouter:
                 "kind": self.kind, "group": self.group, "mode": self.mode,
                 "enforce": self.enforce,
                 "alive": self.last_error is None and self.last_ok is not None,
-                "last_ok": self.last_ok, "last_error": self.last_error}
+                "last_ok": self.last_ok, "last_error": self.last_error,
+                "poll_interval": self.poll_interval,
+                "last_poll": self.last_poll}
 
     def close(self):
         return None
@@ -549,7 +612,6 @@ def probe(host, ports=None, username=None, password=None, timeout=10.0,
         client.connect()
     except AccelError as exc:
         print("<= BLAD: %s" % exc)
-        print("   sprawdz: telnet %s 55200   oraz firewall/porty" % host)
         return 2
     print("<= port %s | prompt %r" % (client.port, client.prompt))
     print("   banner: %s" % (client.banner.splitlines()[0] if client.banner else "-"))
@@ -559,26 +621,24 @@ def probe(host, ports=None, username=None, password=None, timeout=10.0,
         print("<= BLAD show sessions: %s" % exc)
         client.close()
         return 3
-    finally:
-        pass
     rows = parse_sessions(raw)
     print("   show sessions: %d wierszy (sparsowane)" % len(rows))
     if rows:
-        keys = sorted({k for row in rows for k in row})
-        print("   pola: %s" % ", ".join(keys))
         sample = rows[0]
-        print("   przyklad: ifname=%r user=%r ip=%r ip6=%r ip6_dp=%r band=%r state=%r"
+        print("   przyklad: ifname=%r user=%r ip=%r ip6=%r ip6_dp=%r band=%r"
               % (sample.get("ifname"), sample.get("username"), sample.get("ip"),
                  norm6(sample.get("ip6")), norm6(sample.get("ip6_dp")),
-                 parse_rate(sample.get("band")), sample.get("state")))
+                 parse_rate(sample.get("band"))))
+        print("   uptime: %r -> %rs | rx_raw=%s tx_raw=%s"
+              % (sample.get("uptime"), parse_uptime(sample.get("uptime")),
+                 _raw_counter(sample, "rx_bytes_raw", "rx_bytes"),
+                 _raw_counter(sample, "tx_bytes_raw", "tx_bytes")))
     if not rows or dump:
         lines = (raw or "(pusto)").splitlines()
-        print("\n--- surowe show sessions (pierwsze %d / %d linii) ---"
+        print("\n--- surowe show sessions (pierwsze %d / %d) ---"
               % (min(limit, len(lines)), len(lines)))
         for line in lines[:limit]:
             print("   " + line)
-        if not dump and len(lines) > limit:
-            print("   ... (--dump pokaze calosc)")
     client.close()
     return 0 if rows else 1
 
@@ -586,8 +646,7 @@ def probe(host, ports=None, username=None, password=None, timeout=10.0,
 def _main(argv):
     parser = argparse.ArgumentParser(description="accel-ppp: probe / dump")
     parser.add_argument("--probe", metavar="HOST")
-    parser.add_argument("--port", action="append", default=None,
-                        help="port CLI (mozna wielokrotnie); domyslnie 55200, 2001")
+    parser.add_argument("--port", action="append", default=None)
     parser.add_argument("--user", default=None)
     parser.add_argument("--password", default=None)
     parser.add_argument("--timeout", type=float, default=10.0)
@@ -596,8 +655,7 @@ def _main(argv):
     args = parser.parse_args(argv)
     if not args.probe:
         parser.print_help()
-        print("\nprzyklad: python3 -m application.accel --probe 172.31.8.30")
-        print("          python3 -m application.accel --probe 172.31.8.30 --dump")
+        print("\nprzyklad: python3 -m application.accel --probe 172.31.8.30 --dump")
         return 2
     return probe(args.probe, args.port, args.user, args.password, args.timeout,
                  args.dump, args.limit)
