@@ -364,6 +364,13 @@ def create_app(app_ctx) -> FastAPI:
                                                     time.localtime(stat.st_mtime))})
         return {"files": files, "dir": str(resolve("log"))}
 
+    @api.get("/logs/search", dependencies=[read])
+    def logs_search(start: Optional[str] = None, end: Optional[str] = None,
+                    pattern: Optional[str] = None,
+                    limit: int = Query(20000, le=200000)):
+        lines = _read_logs(start, end, limit=limit, pattern=pattern)
+        return {"count": len(lines), "lines": lines, "truncated": len(lines) >= limit}
+
     @api.get("/logs/download", dependencies=[read])
     def logs_download(start: Optional[str] = None, end: Optional[str] = None,
                       pattern: Optional[str] = None, fmt: str = "log",

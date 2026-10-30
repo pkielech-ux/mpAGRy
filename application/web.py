@@ -39,11 +39,21 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
 .acts{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;align-items:center}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px}
 .card{border:1px solid var(--bd);border-radius:6px;padding:10px;background:#0b0e13}
-.chart .row{display:grid;grid-template-columns:92px 1fr 96px;gap:8px;align-items:center;margin:3px 0;font-size:11px}
+.chart .row{display:grid;grid-template-columns:minmax(140px,240px) minmax(80px,1fr) 100px;gap:10px;align-items:center;margin:5px 0;font-size:12px}
+.chart .traffic{grid-column:1/-1}
+.traffic-row{display:grid;grid-template-columns:minmax(220px,34%) minmax(100px,1fr) 110px;gap:12px;align-items:center;margin:7px 0}
+.traffic-label{overflow-wrap:anywhere;color:var(--fg)}
+.traffic-label span{display:block;color:var(--dim);font-size:10px}
+.traffic-track{background:#161b22;border-radius:4px;min-width:80px}
+.traffic-bar{height:16px;background:#58a6ff;border-radius:4px;min-width:2px}
+.traffic-bar.p{background:#8957e5}
+.traffic-value{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
 .chart .bar{background:#1f6feb;height:12px;border-radius:3px;min-width:2px}
 .chart .bar.g{background:#238636}.chart .bar.y{background:#d29922}.chart .bar.p{background:#8957e5}
 .chart .lbl{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chart .val{text-align:right}
+.chart .val{text-align:right;white-space:nowrap}
+.log-results{white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh}
+@media(max-width:800px){.traffic-row{grid-template-columns:minmax(130px,40%) minmax(60px,1fr) 85px;gap:6px}}
 .tl{margin:8px 0;border:1px solid var(--bd);border-radius:6px;padding:8px;background:#0b0e13}
 .axis{position:relative;height:20px;margin-left:170px;border-bottom:1px solid var(--bd)}
 .axis span{position:absolute;top:0;font-size:10px;color:var(--dim);white-space:nowrap;border-left:1px solid #30363d;padding-left:3px}
@@ -79,7 +89,7 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
     <button data-t="client">client</button><button data-t="timeline">timeline</button>
     <button data-t="nat444">nat444</button><button data-t="actions">actions</button>
     <button data-t="terminate">terminate</button><button data-t="logs">logs</button>
-    <button data-t="log">log</button>
+    
   </nav>
   <button class="ghost" id="btn-refresh" title="wymus odczyt z routerow">odśwież cache</button>
   <span class="status" id="hdr-status"></span>
@@ -160,15 +170,43 @@ function render(data,el){
 function chartBars(title,rows,iLabel,iValue,cls){
   const values=rows.map(r=>parseFloat(r[iValue])||0);
   const max=Math.max.apply(null,[1].concat(values));
-  let html=`<div class="card chart"><h3 style="margin-top:0">${esc(title)}</h3>`;
+  let html='<div class="card chart"><h3 style="margin-top:0">'+esc(title)+'</h3>';
   rows.slice(0,12).forEach(r=>{
-    const v=parseFloat(r[iValue])||0;
-    const w=Math.max(1,Math.round(v/max*100));
-    html+=`<div class="row"><div class="lbl" title="${esc(r[iLabel])}">${esc(r[iLabel])}</div>`+
-      `<div><div class="bar ${cls||''}" style="width:${w}%"></div></div>`+
-      `<div class="val">${esc(r[iValue])}</div></div>`;});
+    const value=parseFloat(r[iValue])||0;
+    const pct=Math.max(1,Math.round(value/max*100));
+    html+='<div class="row"><div class="lbl" title="'+esc(r[iLabel])+'">'+
+      esc(r[iLabel])+'</div><div><div class="bar '+(cls||'')+
+      '" style="width:'+pct+'%"></div></div><div class="val">'+
+      esc(r[iValue])+'</div></div>';
+  });
   return html+'</div>';
 }
+
+/* Top RX/TX: szerokie wykresy; pelny login oraz IP w opisie. */
+function chartTraffic(title,rows,valueIndex,colorClass){
+  const values=rows.map(r=>parseFloat(r[valueIndex])||0);
+  const maximum=Math.max.apply(null,[1].concat(values));
+  let html='<div class="card chart traffic"><h3 style="margin-top:0">'+
+    esc(title)+'</h3>';
+  if(!rows.length){
+    return html+'<p class="dim">brak danych</p></div>';
+  }
+  rows.slice(0,10).forEach(row=>{
+    const login=String(row[0]||'-');
+    const ip=String(row[1]||'-');
+    const value=String(row[valueIndex]||'0 B');
+    const number=parseFloat(value)||0;
+    const percent=Math.max(1,Math.round(number/maximum*100));
+    html+='<div class="traffic-row"><div class="traffic-label" title="'+
+      esc(login)+'">'+esc(login)+'<span>'+esc(ip)+'</span></div>'+
+      '<div class="traffic-track"><div class="traffic-bar '+(colorClass||'')+
+      '" style="width:'+percent+'%"></div></div>'+
+      '<div class="traffic-value">'+esc(value)+'</div></div>';
+  });
+  return html+'</div>';
+}
+
+/* Akcje 24 h
 
 /* Akcje 24 h - czytelna lista godzin z liczba akcji (ok/err) */
 function chartActions(actions){
@@ -208,8 +246,8 @@ async function drawCharts(el,stats){
   const tables=stats.tables||[];
   let html='<div class="grid2">';
   if(tables[0]) html+=chartBars('Sesje per router',tables[0].rows,0,3,'g');
-  if(tables[2]) html+=chartBars('Top 10 RX',tables[2].rows,0,2,'');
-  if(tables[3]) html+=chartBars('Top 10 TX',tables[3].rows,0,2,'p');
+  if(tables[2]) html+=chartTraffic('Top 10 RX',tables[2].rows,2,'');
+  if(tables[3]) html+=chartTraffic('Top 10 TX',tables[3].rows,2,'p');
   if(tables[1]) html+=chartBars('Uptime sesji',tables[1].rows,0,1,'y');
   try{ const a=await api('/actions?limit=500'); html+=chartActions(a.actions); }catch(e){}
   el.insertAdjacentHTML('afterbegin',html+'</div>');
@@ -402,13 +440,23 @@ const views={
       <input id="m" placeholder="fraza (puste = wszystkie)" size="26">${routerOptions()}
       <label class="dim"><input type="checkbox" id="auto"> auto 10 s</label>
       <button class="go">szukaj</button></form>
-      <div class="acts"><button class="danger" id="bulk" disabled>rozłącz zaznaczone</button><button class="danger" id="bulk-router" title="wszyscy klienci z routera - jedno logowanie">rozłącz cały router</button>
+      <div class="acts"><button class="danger" id="bulk" disabled>rozłącz zaznaczone</button>
       <span class="dim" id="selinfo">zaznaczono: 0</span></div><div id="out"></div>`;
-    $('#fsess').onsubmit=runShow;
-    $('#bulk').onclick=function(){ bulkTerminate(selectedLogins(),this); };
-    $('#bulk-router').onclick=function(){ routerMassTerminate(this); };
-    $('#auto').onchange=function(){
-      if(window._sessTimer){ clearInterval(window._sessTimer); window._sessTimer=null; }
+    const sessionsForm=$('#fsess');
+    if(sessionsForm) sessionsForm.onsubmit=runShow;
+
+    // Masowe rozłączanie całego routera jest wyłączone.
+    const bulkButton=$('#bulk');
+    if(bulkButton) bulkButton.onclick=function(){
+      bulkTerminate(selectedLogins(),this);
+    };
+
+    const autoRefresh=$('#auto');
+    if(autoRefresh) autoRefresh.onchange=function(){
+      if(window._sessTimer){
+        clearInterval(window._sessTimer);
+        window._sessTimer=null;
+      }
       if(this.checked) window._sessTimer=setInterval(()=>runShow(null),10000);
     };
     return runShow(null);
@@ -465,29 +513,32 @@ const views={
   },
 
   logs: async el=>{
-    const now=new Date(), ago=new Date(now.getTime()-3600000);
-    const iso=d=>{const p=n=>String(n).padStart(2,'0');
-      return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes());};
-    el.innerHTML=`<form id="flogs">
-      <label class="dim">od <input id="ls" type="datetime-local" value="${iso(ago)}"></label>
-      <label class="dim">do <input id="le" type="datetime-local" value="${iso(now)}"></label>
-      <input id="lp" placeholder="filtr tekstowy (opcjonalnie)" size="24">
-      <select id="lf"><option value="log">.log</option><option value="txt">.txt</option></select>
-      <button class="go">pobierz</button></form><div id="out"></div>`;
+    const now=new Date();
+    const ago=new Date(now.getTime()-3600000);
+    const iso=d=>{
+      const p=n=>String(n).padStart(2,'0');
+      return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+
+        'T'+p(d.getHours())+':'+p(d.getMinutes());
+    };
+    el.innerHTML='<form id="flogs">'+
+      '<label class="dim">od <input id="ls" type="datetime-local" value="'+iso(ago)+'"></label>'+
+      '<label class="dim">do <input id="le" type="datetime-local" value="'+iso(now)+'"></label>'+
+      '<input id="lp" placeholder="filtr tekstowy (opcjonalnie)" size="24">'+
+      '<select id="lf"><option value="log">.log</option><option value="txt">.txt</option></select>'+
+      '<button class="go">szukaj i wyświetl</button>'+
+      '<button type="button" class="ghost" id="logs-download" disabled>pobierz wynik</button>'+
+      '</form><div id="logs-summary" class="dim"></div><div id="out"></div>';
     $('#flogs').onsubmit=runLogs;
-    try{
-      const meta=await api('/logs/meta');
-      const box=document.createElement('div');
-      render({tables:[{title:'Pliki logów ('+esc(meta.dir)+')',columns:['name','size','modified'],
-        rows:(meta.files||[]).map(f=>[f.name,f.size,f.modified])}]},box);
-      $('#out').innerHTML=box.innerHTML;
-    }catch(e){}
+    $('#logs-download').onclick=downloadLogs;
+    await runLogs(null);
   },
 
   log: async el=>{
-    const d=await api('/log?limit=300');
-    el.innerHTML=`<h3>log (${d.lines.length})</h3><pre>${esc(d.lines.join('\n'))}</pre>`;
+    // Stary przycisk "log" przekierowuje do zintegrowanego widoku logs.
+    switchView("logs");
   }
+
+
 };
 
 async function runShow(ev){
@@ -677,15 +728,53 @@ async function runTerm(ev){
   return false;
 }
 
-function runLogs(ev){
+async function runLogs(ev){
   if(ev&&ev.preventDefault) ev.preventDefault();
-  const q=new URLSearchParams({start:$('#ls').value,end:$('#le').value,
-                               pattern:$('#lp').value,fmt:$('#lf').value});
-  const link=document.createElement('a');
-  link.href='/logs/download?'+q.toString(); link.download='';
-  document.body.appendChild(link); link.click(); link.remove();
-  toast('<b>pobieranie logu:</b> '+esc(q.toString()));
+  const out=$('#out');
+  if(!out) return false;
+
+  const query=new URLSearchParams({
+    start:$('#ls') ? $('#ls').value : '',
+    end:$('#le') ? $('#le').value : '',
+    pattern:$('#lp') ? $('#lp').value.trim() : '',
+    limit:'20000'
+  });
+  out.innerHTML='<p class="dim">wyszukiwanie logów…</p>';
+
+  try{
+    const data=await api('/logs/search?'+query.toString());
+    const lines=data.lines||[];
+    const summary=$('#logs-summary');
+    if(summary) summary.textContent='Znaleziono: '+lines.length+
+      (data.truncated?' (wynik ograniczony limitem)':'');
+
+    if(!lines.length){
+      out.innerHTML='<p class="dim">brak wpisów dla wybranego zakresu</p>';
+    }else{
+      // Tekst jest escapowany przed wstawieniem do HTML.
+      out.innerHTML='<pre class="log-results">'+esc(lines.join('\n'))+'</pre>';
+    }
+
+    const download=$('#logs-download');
+    if(download){
+      download.disabled=false;
+      download.dataset.query=query.toString();
+    }
+  }catch(err){
+    out.innerHTML='<pre class="err">'+esc(err.message||err)+'</pre>';
+    const download=$('#logs-download');
+    if(download) download.disabled=true;
+  }
   return false;
+}
+
+function downloadLogs(){
+  const button=$('#logs-download');
+  if(!button||button.disabled) return;
+  const query=button.dataset.query||'';
+  // Ten sam endpoint i dokładnie te same filtry, co wyświetlony wynik.
+  window.location.href='/logs/download?'+query+
+    '&fmt='+encodeURIComponent($('#lf') ? $('#lf').value : 'log');
 }
 
 /* ---------------- nawigacja ---------------- */
