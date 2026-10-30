@@ -48,7 +48,7 @@ class TerminateRequest(BaseModel):
     field: str = "login"
     match: str
     router: Optional[str] = None
-    method: str = "radius"
+    method: str = "auto"
     force: bool = False
     dry_run: Optional[bool] = None
     queue: bool = False
@@ -56,7 +56,7 @@ class TerminateRequest(BaseModel):
 
 class BulkTerminateRequest(BaseModel):
     logins: list[str] = Field(default_factory=list)
-    method: str = "radius"
+    method: str = "auto"
     dry_run: Optional[bool] = None
 
 
@@ -294,6 +294,14 @@ def create_app(app_ctx) -> FastAPI:
     # -------------------------------------------------------------- terminate
     @api.post("/diag/terminate", dependencies=[write])
     def diag_terminate(body: TerminateRequest, principal=Depends(principal_of)):
+        if body.field == "router" and not bool(
+                (app_ctx.cfg.get("safety") or {}).get("allow_router_cut", False)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="masowe rozłączenie całego routera jest wyłączone",
+            )
+
         payload = {"field": body.field, "match": body.match, "router": body.router,
                    "method": body.method, "force": body.force,
                    "dry_run": body.dry_run, "reason": "api"}
@@ -317,7 +325,7 @@ def create_app(app_ctx) -> FastAPI:
         jobs = []
         for login in dict.fromkeys(logins):
             jobs.append(app_ctx.jobs.submit("terminate", {
-                "field": "login", "match": login, "method": "radius",
+                "field": "login", "match": login, "method": "auto",
                 "force": True, "dry_run": body.dry_run, "reason": "bulk-web"}))
         if principal is not None:
             auth.account_command(principal, "terminate-bulk", "%s sesji" % len(jobs))

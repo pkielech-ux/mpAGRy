@@ -181,9 +181,11 @@ class HistoryStore(_Base):
 
     @staticmethod
     def _fingerprint(client):
-        return json.dumps([client.pppoe_ip, client.pppoe_ip6, client.pppoe_ip6_dp,
-                           client.band, client.state, client.router, client.started],
-                          default=str, sort_keys=True)
+        return json.dumps([
+            client.pppoe_ip, client.pppoe_ip6, client.pppoe_ip6_dp,
+            client.band, client.state, client.router, client.started,
+        ], default=str, sort_keys=True)
+
 
     def sample(self, clients, force=False) -> int:
         if not self.enabled or not clients:
@@ -208,11 +210,19 @@ class HistoryStore(_Base):
             if not (force or changed or stale):
                 continue
             payload = json.dumps({
-                "ts": round(now, 1), "ip": client.pppoe_ip, "ip6": client.pppoe_ip6,
-                "ip6dp": client.pppoe_ip6_dp, "band": client.band, "state": client.state,
-                "router": client.router, "uptime": client.uptime,
+                "ts": round(now, 1),
+                "ip": client.pppoe_ip,
+                "ip6": client.pppoe_ip6,
+                "ip6dp": client.pppoe_ip6_dp,
+                "band": client.band,
+                "state": client.state,
+                "router": client.router,
+                "uptime": client.uptime,
                 "started": client.started,
+                "rx_bytes": int(client.rx_bytes or 0),
+                "tx_bytes": int(client.tx_bytes or 0),
             }, default=str)
+
             key = self._key(login)
             pipe.zadd(key, {payload: now})
             pipe.zremrangebyscore(key, 0, now - self.ttl_days * 86400)

@@ -67,6 +67,10 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
 #login input{width:100%;margin-bottom:8px}
 .status{color:var(--dim);font-size:11px;display:flex;gap:10px;align-items:center}
 .status b{color:var(--fg);font-weight:600}
+
+/* fix-web-login-v2 */
+#login{display:flex}
+#login.hidden{display:none}
 </style></head><body>
 <header>
   <b>MPAGR</b>
@@ -212,12 +216,25 @@ async function drawCharts(el,stats){
 }
 
 function methodButtons(r){
-  const kind=(r.router_kind||'').toLowerCase();
-  const login=esc(r.username), ip=esc(r.pppoe_ip), rn=esc(r.router||'');
-  if(kind==='accel'){
-    return `<button class="icon r" data-act="term" data-login="${login}" data-ip="${ip}" data-method="telnet" title="terminate (telnet ${rn})">${ICON.telnet}</button>`;
+  const kind = String(r.router_kind || '').toLowerCase();
+  const login = esc(r.username);
+  const ip = esc(r.pppoe_ip);
+  const router = esc(r.router || '');
+
+  if(kind === 'accel'){
+    // Soft-router: rozłączanie wyłącznie przez telnet accel-ppp.
+    return `<button class="icon r" data-act="term" data-login="${login}"
+      data-ip="${ip}" data-method="telnet"
+      title="terminate przez Telnet na ${router}">${ICON.telnet}</button>`;
   }
-  return `<button class="icon s" data-act="term" data-login="${login}" data-ip="${ip}" data-method="ssh" title="cut access-user (SSH ${rn})">${ICON.ssh}</button>`;
+
+  // NE8000: zachowujemy RADIUS Disconnect oraz SSH cut.
+  return `<button class="icon r" data-act="term" data-login="${login}"
+      data-ip="${ip}" data-method="radius"
+      title="RADIUS Disconnect">${ICON.radius}</button>
+    <button class="icon s" data-act="term" data-login="${login}"
+      data-ip="${ip}" data-method="ssh"
+      title="cut access-user przez SSH na ${router}">${ICON.ssh}</button>`;
 }
 
 /* ---------------- rozlaczanie ---------------- */
@@ -436,8 +453,12 @@ const views={
     el.innerHTML=`<form id="fterm"><select id="f"><option>login</option><option>username</option>
       <option>ip</option><option>client</option><option>mac</option></select>
       <input id="m" placeholder="fraza" size="30" required>${routerOptions()}
-      <select id="mth"><option value="radius">RADIUS Disconnect</option>
-      <option value="ssh">SSH cut access-user</option></select>
+        <select id="mth">
+          <option value="auto">Automatycznie wg routera</option>
+          <option value="telnet">Telnet (accel-ppp)</option>
+          <option value="radius">RADIUS Disconnect (NE8000)</option>
+          <option value="ssh">SSH cut access-user (NE8000)</option>
+        </select>
       <label class="dim"><input id="fr" type="checkbox"> force</label>
       <button class="danger">rozłącz</button></form><div id="out"></div>`;
     $('#fterm').onsubmit=runTerm;
@@ -512,21 +533,87 @@ function selUpdate(){
   if(btn) btn.disabled=n===0;
 }
 
+function clientActions(session, ident){
+  const kind = String(session.router_kind || '').toLowerCase();
+  const login = esc(session.username || ident);
+  const ip = esc(session.pppoe_ip || '');
+
+  if(kind === 'accel'){
+    return `<button class="icon r" data-act="term" data-login="${login}"
+      data-ip="${ip}" data-method="telnet"
+      title="terminate przez Telnet">${ICON.telnet}</button>
+      <button class="ghost" data-act="timeline" data-ident="${login}">timeline</button>`;
+  }
+
+  return `<button class="danger" data-act="term" data-login="${login}"
+      data-ip="${ip}" data-method="radius">RADIUS Disconnect</button>
+    <button class="ghost" data-act="term" data-login="${login}"
+      data-ip="${ip}" data-method="ssh">SSH cut</button>
+    <button class="ghost" data-act="timeline" data-ident="${login}">timeline</button>`;
+}
+
 async function runClient(ev){
   if(ev&&ev.preventDefault) ev.preventDefault();
-  const ident=$('#id').value.trim();
-  const q=new URLSearchParams({days:$('#d').value,include_raw:$('#raw').checked});
-  const out=$('#out'); out.innerHTML='<p class="dim">ładowanie…</p>';
+
+  const idInput=$('#id');
+  const output=$('#out');
+  if(!idInput||!output) return false;
+
+  const ident=(idInput.value||'').trim();
+  if(!ident){
+    output.innerHTML='<p class="warn">Podaj login lub adres IP.</p>';
+    return false;
+  }
+
+  const daysInput=$('#d');
+  const rawInput=$('#raw');
+  const query=new URLSearchParams({
+    days:daysInput ? daysInput.value : '7',
+    include_raw:rawInput ? String(rawInput.checked) : 'false'
+  });
+
+  output.innerHTML='<p class="dim">Ładowanie diagnostyki…</p>';
+
   try{
-    const d=await api('/diag/client/'+encodeURIComponent(ident)+'?'+q.toString());
-    out.innerHTML=''; render(d,out);
-    const s=d.session||{}; const login=s.username||ident;
-    $('#act').innerHTML=`<div class="acts">
-      <button class="danger" data-act="term" data-login="${esc(login)}" data-method="radius">Disconnect (RADIUS)</button>
-      <button class="ghost" data-act="term" data-login="${esc(login)}" data-method="ssh">cut access-user (SSH)</button>
-      <button class="ghost" data-act="timeline" data-ident="${esc(login)}">timeline</button>
-      <button class="ghost" data-act="nat444" data-ip="${esc(s.pppoe_ip||'')}">NAT444</button></div>`;
-  }catch(e){ out.innerHTML=`<pre class="err">${esc(e.message)}</pre>`; }
+    const data=await api(
+      '/diag/client/'+encodeURIComponent(ident)+'?'+query.toString()
+    );
+    output.innerHTML='';
+    render(data,output);
+
+    const actionBox=$('#act');
+    if(!actionBox) return false;
+
+    const session=data.session||{};
+    const login=session.username||ident;
+    const kind=String(session.router_kind||'').toLowerCase();
+
+    // Accel: telnet. NE8000: dostepne sa RADIUS i SSH.
+    if(kind==='accel'){
+      actionBox.innerHTML=
+        '<div class="acts">'+
+        '<button class="danger" data-act="term" data-login="'+esc(login)+
+        '" data-ip="'+esc(session.pppoe_ip||'')+
+        '" data-method="telnet">Rozłącz przez Telnet</button>'+
+        '<button class="ghost" data-act="timeline" data-ident="'+esc(login)+
+        '">Timeline</button>'+
+        '</div>';
+    }else{
+      actionBox.innerHTML=
+        '<div class="acts">'+
+        '<button class="danger" data-act="term" data-login="'+esc(login)+
+        '" data-ip="'+esc(session.pppoe_ip||'')+
+        '" data-method="radius">Disconnect (RADIUS)</button>'+
+        '<button class="ghost" data-act="term" data-login="'+esc(login)+
+        '" data-ip="'+esc(session.pppoe_ip||'')+
+        '" data-method="ssh">cut access-user (SSH)</button>'+
+        '<button class="ghost" data-act="timeline" data-ident="'+esc(login)+
+        '">Timeline</button>'+
+        '</div>';
+    }
+  }catch(err){
+    output.innerHTML='<pre class="err">'+esc(err.message||err)+'</pre>';
+  }
   return false;
 }
 

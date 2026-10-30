@@ -12,6 +12,9 @@
     "socket_timeout": 5,
     "restart_cmd": "/etc/init.d/redis-server restart"
   },
+  "safety": {
+  "allow_router_cut": false
+},
   "log": {
     "dir": "log",
     "file": "mpagr.log",
@@ -208,8 +211,8 @@
     },
     "history": {
       "enabled": true,
-      "days": 7,
-      "max_samples": 5000,
+      "days": 30,
+      "max_samples": 30000,
       "heartbeat": 300
     },
     "diagnostics": {

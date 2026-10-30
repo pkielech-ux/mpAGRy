@@ -64,11 +64,14 @@ class ActionExecutor:
     def _resolve_method(self, action, router, method):
         method = str(method or self.default_method or "auto").lower()
         if method in ("auto", ""):
-            if router is not None:
-                return "telnet" if getattr(router, "kind", "") == "accel" else "ssh"
+            if router is not None and getattr(router, "kind", "") == "accel":
+                return "telnet"
+            if router is not None and getattr(router, "kind", "") == "huawei":
+                return "ssh"
             return "radius"
+
         if router is not None and getattr(router, "kind", "") == "accel":
-            return "telnet"
+            return "telnet"  # accel nigdy nie idzie przez CoA/Disconnect
         return method
 
     # ------------------------------------------------------------------ pojedyncza

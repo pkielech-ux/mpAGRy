@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime
+import re
 
 from .client import ClientPPPoE, human_bytes, human_duration
 from .logger import Logger
@@ -81,9 +82,13 @@ def _band_text(value):
 
 
 def _is_accel(client):
-    """NAT 1:1/1:N dotyczy tylko klientow z accela (NE8000 robi NAT444)."""
-    return str(getattr(client, "src", "") or "").lower() == "accel"
-
+    """Rozpoznaje accel po jawnej cesze albo nazwie AGR soft-routera."""
+    if str(getattr(client, "router_kind", "") or "").lower() == "accel":
+        return True
+    if str(getattr(client, "src", "") or "").lower() == "accel":
+        return True
+    router = str(getattr(client, "router", "") or "").lower()
+    return bool(re.fullmatch(r"(agr|AGR)(?:30|31|32|33|35|50|51|52|53)", router))
 
 def _short(value, limit=90):
     text = "" if value is None else str(value)
@@ -228,7 +233,11 @@ class Diagnostics:
             haystack = " ".join("" if v is None else str(v) for v in values).lower()
             if not needle or needle in haystack:
                 found.append(session)
-        found.sort(key=lambda s: str(s.get("pppoe_ip") or ""))
+        found.sort(key=lambda s: (
+            -(int(s.get("uptime") or 0)),
+            str(s.get("username") or "").lower(),
+            str(s.get("pppoe_ip") or ""),
+        ))
         return found
 
     def _match_ident(self, ident):
@@ -264,6 +273,9 @@ class Diagnostics:
 
     # ------------------------------------------------------------ pppoe stats
     def stats(self):
+        # fix_stats_bands_init_v1
+        bands = {}
+        states = {}
         clients = [self._to_client(s) for s in self._sessions().values() if isinstance(s, dict)]
         per_router = {}
         for client in clients:
@@ -280,8 +292,16 @@ class Diagnostics:
                 if info.get("last_ok") else "-",
                 _short(info.get("last_error") or "", 60)])
 
-        buckets = {"< 5 min": 0, "< 1 h": 0, "< 1 d": 0, ">= 1 d": 0, "brak": 0}
-        bands, states = {}, {}
+        buckets = {
+            "< 5 min": 0,
+            "5 min - 1 h": 0,
+            "1 h - 1 d": 0,
+            "1 d - 7 d": 0,
+            "7 d - 30 d": 0,
+            ">= 30 d": 0,
+            "brak": 0,
+        }
+
         for client in clients:
             uptime = client.uptime
             if uptime is None:
@@ -289,11 +309,16 @@ class Diagnostics:
             elif uptime < 300:
                 buckets["< 5 min"] += 1
             elif uptime < 3600:
-                buckets["< 1 h"] += 1
+                buckets["5 min - 1 h"] += 1
             elif uptime < 86400:
-                buckets["< 1 d"] += 1
+                buckets["1 h - 1 d"] += 1
+            elif uptime < 7 * 86400:
+                buckets["1 d - 7 d"] += 1
+            elif uptime < 30 * 86400:
+                buckets["7 d - 30 d"] += 1
             else:
-                buckets[">= 1 d"] += 1
+                buckets[">= 30 d"] += 1
+
             bands[client.band or "brak"] = bands.get(client.band or "brak", 0) + 1
             states[client.state or "?"] = states.get(client.state or "?", 0) + 1
 
@@ -449,8 +474,11 @@ class Diagnostics:
                 result["tables"].append(_table("NAT444 (ostatnie %s dni)" % days, NAT444_COLS,
                                                client.nat444, align=NAT444_ALIGN))
             if client.nat1n and _is_accel(client):
-                result["tables"].append(_table("Historia NAT 1:N (AGRyPrzeladowanie)",
-                                               NAT1N_COLS, client.nat1n))
+                result["tables"].append(_table(
+                    "Historia NAT 1:N (AGRyPrzeladowanie)",
+                    NAT1N_COLS,
+                    client.nat1n,
+                ))
             if firewall:
                 result["tables"].append(_table("Firewall (forward)", FW_COLS, firewall,
                                                align=FW_ALIGN))
@@ -575,6 +603,33 @@ class Diagnostics:
         if not samples and not hist:
             notes.append("brak probek historii MPAGR - pojawia sie po kilku cyklach poll")
 
+        def traffic_runs(counter_field, label):
+            ordered = [s for s in samples if s.get("ts") is not None]
+            ordered.sort(key=lambda s: float(s["ts"]))
+            bars = []
+            for previous, current in zip(ordered, ordered[1:]):
+                t0, t1 = float(previous["ts"]), float(current["ts"])
+                elapsed = t1 - t0
+                if elapsed <= 0:
+                    continue
+                try:
+                    delta = int(current.get(counter_field) or 0) - \
+                            int(previous.get(counter_field) or 0)
+                except (TypeError, ValueError):
+                    continue
+                # reset licznika/sesja od nowa — nie rysuj błędnego ujemnego transferu
+                if delta < 0:
+                    continue
+                kbps = round(delta * 8 / elapsed / 1000, 1)
+                bars.append({
+                    "from_ts": t0, "to_ts": t1,
+                    "from": _iso(t0), "to": _iso(t1),
+                    "label": "%s kbps" % kbps,
+                    "kind": "traffic",
+                    "meta": {"kbps": kbps, "bytes": delta},
+                })
+            return bars
+
         def runs(field, kind):
             out, current = [], None
             for sample in samples:
@@ -627,6 +682,8 @@ class Diagnostics:
                 "summary": summary,
                 "lanes": [
                     {"id": "session", "label": "Sesje PPPoE", "css": "sess", "bars": session_bars},
+                    {"id": "download", "label": "Download (TX)", "css": "band","bars": traffic_runs("tx_bytes", "download")},
+                    {"id": "upload", "label": "Upload (RX)", "css": "v6","bars": traffic_runs("rx_bytes", "upload")},
                     {"id": "ipv4", "label": "IPv4 (adresacja)", "css": "v4", "bars": ipv4_bars},
                     {"id": "ipv6_nd", "label": "IPv6 ND /64", "css": "v6", "bars": runs("ip6", "v6")},
                     {"id": "ipv6_pd", "label": "IPv6 PD", "css": "v6pd", "bars": runs("ip6dp", "v6pd")},

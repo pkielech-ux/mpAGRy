@@ -7,7 +7,6 @@ import time
 
 from .actions import ActionExecutor
 from .api import create_app
-from .cache import ActionLog, SessionCache, StateStore
 from .client import ClientPPPoE
 from .compare import Action, Comparator
 from .config import ConfigLoader
@@ -62,8 +61,16 @@ class MPAGR:
 
         self.radius = RadiusControl(self.cfg, self.logger, self.db, state=self.state,
                                     nas_resolver=self._nas_for_router)
-        self.executor = ActionExecutor(self.cfg, self.logger, self.radius,
-                                       self.state, self.action_log)
+        self.executor = ActionExecutor(
+            self.cfg,
+            self.logger,
+            self.radius,
+            self.state,
+            self.action_log,
+            routers=self.routers,
+            cache=self.cache,
+        )
+
         self.ppp = PPP(self.cfg, self.logger, self.routers, self.db, self.cache,
                        self.comparator, self.executor, self.state, history=self.history)
 
@@ -162,18 +169,27 @@ class MPAGR:
 
     def _job_terminate(self, payload):
         return self.diag.terminate(
-            payload.get("field", "login"), payload.get("match"),
-            payload.get("router"), method=payload.get("method", "radius"),
-            force=bool(payload.get("force")), dry_run=payload.get("dry_run"),
+            payload.get("field", "login"),
+            payload.get("match"),
+            payload.get("router"),
+            method=payload.get("method", "auto"),
+            force=bool(payload.get("force")),
+            dry_run=payload.get("dry_run"),
             reason=payload.get("reason") or "api",
         )
 
     def diag_refresh(self, router=None):
         """Synchroniczne odświeżenie cache (dla shell)."""
         only = [router] if router else None
-        actual, failed = self.routers.collect(ClientPPPoE, self.ppp.ip6_network, only=only)
-        self.cache.put_many(actual, include_raw=self.ppp.cache_raw,
-                            meta={"refresh": True, "failed_routers": failed})
+        actual, failed = self.routers.collect(
+            ClientPPPoE, self.ppp.ip6_network, only=only, force=True
+        )
+        self.cache.put_many(
+            actual,
+            include_raw=self.ppp.cache_raw,
+            meta={"refresh": True, "failed_routers": failed},
+        )
+
         return {"title": "refresh", "count": len(actual), "kv": [
             {"title": "refresh", "items": [["sesje", len(actual)],
                                            ["padłe routery", failed or "-"]]}],

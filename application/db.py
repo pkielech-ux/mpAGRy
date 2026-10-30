@@ -514,8 +514,11 @@ class DB:
 
     # ------------------------------------------------------------------ NAT 1:1 / 1:N
     def nat1n_actual(self, internal_ip, limit=10):
-        sql = ("SELECT external_ip, internal_ip, start_date, stop_date FROM nat1n "
-               "WHERE internal_ip = %s ORDER BY start_date DESC LIMIT %s")
+        sql = (
+            "SELECT external_ip, internal_ip, start_date, stop_date FROM nat1n "
+            "WHERE internal_ip = %s "
+            "ORDER BY (stop_date IS NULL) DESC, start_date DESC LIMIT %s"
+        )
         try:
             rows = self.conn("agry").query_dict(sql, (str(internal_ip), int(limit))) or []
         except Exception as exc:
