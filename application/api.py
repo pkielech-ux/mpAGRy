@@ -438,8 +438,10 @@ def create_app(app_ctx) -> FastAPI:
         logger.log("exception", "API %s: %s" % (request.url.path, exc), "API")
         return JSONResponse(status_code=500, content={"error": str(exc),
                                                       "path": request.url.path})
-
+    from .docs_web import create_docs_router
+    api.include_router(create_docs_router(app_ctx))
     api.include_router(create_web_router(app_ctx))
+
     return api
 
 

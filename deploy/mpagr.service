@@ -1,0 +1,34 @@
+[Unit]
+Description=MPAGR - MULTIPLAY AGR manager
+Documentation=https://git.system.multiplay.pl/di/mpagry
+After=network-online.target redis-server.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mpagr
+Group=mpagr
+# pam_unix musi czytac /etc/shadow
+SupplementaryGroups=shadow
+WorkingDirectory=/opt/mpagr
+EnvironmentFile=-/etc/mpagr/mpagr.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/mpagr/.venv/bin/python /opt/mpagr/main.py run
+Restart=on-failure
+RestartSec=10
+
+AmbientCapabilities=CAP_DAC_OVERRIDE
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/var/lib/mpagr /var/log/mpagr /opt/mpagr/cache
+NoNewPrivileges=no
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+#%PAM-1.0
+# MPAGR - logowanie kontami systemowymi (tylko uwierzytelnianie).
+# Instalacja: cp deploy/pam.d-mpagr /etc/pam.d/mpagr
+auth       required   pam_env.so
+auth       required   pam_unix.so try_first_pass nullok
+account    required   pam_unix.so
