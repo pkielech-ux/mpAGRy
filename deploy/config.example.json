@@ -10,6 +10,12 @@
     "password": null,
     "prefix": "mpagr",
     "socket_timeout": 5,
+    "socket_connect_timeout": 5,
+    "health_check_interval": 30,
+    "retries": 3,
+    "retry_backoff": 0.4,
+    "loading_retries": 10,
+    "loading_wait": 2.0,
     "restart_cmd": "/etc/init.d/redis-server restart"
   },
   "log": {

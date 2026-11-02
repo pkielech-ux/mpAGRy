@@ -55,9 +55,12 @@ class ActionExecutor:
         if self.state is None or not self.cooldown:
             return False
         key = "cooldown:%s:%s" % (action.kind, action.ip)
-        if self.state.get(key):
-            return True
-        self.state.set(key, int(time.time()), ttl=self.cooldown)
+        try:
+            if self.state.get(key):
+                return True
+            self.state.set(key, int(time.time()), ttl=self.cooldown)
+        except Exception as exc:                 # Redis LOADING/down: akcja mimo to
+            self.logger.display("e3", "cooldown pominiety: %s" % exc, "ACTION")
         return False
 
     # ------------------------------------------------------------------ metody

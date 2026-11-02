@@ -10,3 +10,4 @@ mysql-connector-python>=8.3
 psycopg2-binary>=2.9
 prompt_toolkit>=3.0
 prettytable>=3.10
+booktype

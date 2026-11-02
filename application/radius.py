@@ -88,7 +88,52 @@ class RadiusControl:
                 nas = None
         return session_id, nas
 
-    # ------------------------------------------------------------------ wysyłka
+    @staticmethod
+    def _reply_attr(reply, name):
+        """Bezpiecznie pobiera atrybut z odpowiedzi pyrad."""
+        try:
+            value = reply[name]
+        except (KeyError, TypeError, AttributeError):
+            return None
+
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else None
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        return value
+
+    @staticmethod
+    def _disconnect_cause_text(value):
+        """Czytelne opisy standardowych atrybutów RADIUS Error-Cause."""
+        if value is None:
+            return None
+        try:
+            cause = int(value)
+        except (TypeError, ValueError):
+            return str(value)
+
+        descriptions = {
+            201: (
+                "Huawei: nie udało się pobrać danych użytkownika po CID "
+                "(RFC 3576: Residual Session Context Removed; zwykle ACK-only)"
+            ),
+            202: "Invalid EAP Packet (Ignored)",
+            401: "Unsupported Attribute",
+            402: "Missing Attribute",
+            403: "NAS Identification Mismatch",
+            404: "Invalid Request",
+            405: "Unsupported Service",
+            406: "Unsupported Extension",
+            501: "Administratively Prohibited",
+            502: "Request Not Routable (Proxy)",
+            503: "Session Context Not Found",
+            504: "Session Context Not Removable",
+            505: "Other Proxy Processing Error",
+            506: "Resources Unavailable",
+            507: "Request Initiated",
+        }
+        return "%s (%s)" % (descriptions.get(cause, "nieznany Error-Cause"), cause)
+
     def send(self, code, username, attributes, nas=None, session_id=None, router=None):
         from pyrad import packet as pkt
 
@@ -96,35 +141,102 @@ class RadiusControl:
             db_session, db_nas = self.resolve(username, router)
             session_id = session_id or db_session
             nas = nas or db_nas
+
         if not nas:
-            return {"status": "error", "username": username,
-                    "error": "brak NAS (radacct + fallback)"}
+            return {
+                "status": "error",
+                "username": username,
+                "kind": "coa" if code == pkt.CoARequest else "disconnect",
+                "error": "brak NAS (radacct + fallback)",
+            }
+
         if not session_id and not self.allow_without_session_id:
-            return {"status": "error", "username": username, "nas": nas,
-                    "error": "brak Acct-Session-Id (wymagane)"}
+            return {
+                "status": "error",
+                "username": username,
+                "nas": nas,
+                "kind": "coa" if code == pkt.CoARequest else "disconnect",
+                "error": "brak Acct-Session-Id (wymagane)",
+            }
 
         attrs = dict(attributes)
         attrs[USER_NAME] = username
         if session_id:
             attrs[ACCT_SESSION_ID] = session_id
 
-        kind = "coa" if code == pkt.CoARequest else "disconnect"
+        is_coa = code == pkt.CoARequest
+        kind = "coa" if is_coa else "disconnect"
+
         try:
             client = self.client(nas)
-            params = {k.replace("-", "_"): v for k, v in attrs.items() if v is not None}
-            reply = client.SendPacket(client.CreateCoAPacket(code=code, **params))
-            ok = reply.code in (pkt.CoAACK, pkt.DisconnectACK)
-            result = {"status": "ok" if ok else "error", "code": int(reply.code),
-                      "nas": nas, "session_id": session_id, "username": username,
-                      "kind": kind, "partial": not session_id}
-            self.logger.display("p2" if ok else "e2",
-                                f"{kind} {username} nas={nas} code={reply.code}", "RADIUS")
+            params = {
+                key.replace("-", "_"): value
+                for key, value in attrs.items()
+                if value is not None
+            }
+            request = client.CreateCoAPacket(code=code, **params)
+            reply = client.SendPacket(request)
+
+            reply_code = int(reply.code)
+            expected_ack = pkt.CoAACK if is_coa else pkt.DisconnectACK
+            ok = reply_code == expected_ack
+
+            cause_raw = self._reply_attr(reply, "Error-Cause")
+            cause = self._disconnect_cause_text(cause_raw)
+            message = self._reply_attr(reply, "Reply-Message")
+
+            if ok:
+                error = None
+            else:
+                response_name = (
+                    "Disconnect-NAK" if not is_coa and reply_code == 42
+                    else "CoA-NAK" if is_coa and reply_code == 45
+                    else "RADIUS code %s" % reply_code
+                )
+                details = [response_name]
+                if cause:
+                    details.append("Error-Cause: %s" % cause)
+                if message:
+                    details.append("Reply-Message: %s" % message)
+                error = "; ".join(details)
+
+            result = {
+                "status": "ok" if ok else "error",
+                "code": reply_code,
+                "error_cause": cause_raw,
+                "reply_message": message,
+                "error": error,
+                "nas": nas,
+                "session_id": session_id,
+                "username": username,
+                "kind": kind,
+                "partial": not bool(session_id),
+            }
+
+            level = "p2" if ok else "e2"
+            suffix = "" if not error else " | %s" % error
+            self.logger.display(
+                level,
+                "%s %s nas=%s code=%s%s"
+                % (kind, username, nas, reply_code, suffix),
+                "RADIUS",
+            )
             return result
+
         except Exception as exc:
             detail = self._exc_text(exc)
-            self.logger.display("e2", f"{kind} {username}@{nas}: {detail}", "RADIUS")
-            return {"status": "error", "error": detail, "nas": nas,
-                    "session_id": session_id, "username": username, "kind": kind}
+            self.logger.display(
+                "e2", "%s %s@%s: %s" % (kind, username, nas, detail), "RADIUS"
+            )
+            return {
+                "status": "error",
+                "error": detail,
+                "nas": nas,
+                "session_id": session_id,
+                "username": username,
+                "kind": kind,
+            }
+
     @staticmethod
     def _exc_text(exc):
         """pyrad.Timeout ma puste str() - zawsze zwroc czytelny opis."""

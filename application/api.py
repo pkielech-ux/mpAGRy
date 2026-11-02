@@ -17,6 +17,9 @@ from .mem import Mem
 from .paths import resolve
 from .web import create_web_router
 
+from redis.exceptions import RedisError
+
+
 
 # ------------------------------------------------------------------ modele
 class LoginRequest(BaseModel):
@@ -433,11 +436,17 @@ def create_app(app_ctx) -> FastAPI:
                        % (key, value, principal.label() if principal else "?"), "API")
         return {"key": key, "value": Mem.get(key), "blocked": Mem.blocked()}
 
-    @api.exception_handler(Exception)
-    async def unhandled(request: Request, exc: Exception):
-        logger.log("exception", "API %s: %s" % (request.url.path, exc), "API")
-        return JSONResponse(status_code=500, content={"error": str(exc),
-                                                      "path": request.url.path})
+    @api.exception_handler(RedisError)
+    async def redis_error_handler(request: Request, exc: RedisError):
+        logger.log("exception", "Redis %s: %s" % (request.url.path, exc), "API")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "Redis chwilowo niedostępny lub ładuje dane",
+                "path": request.url.path,
+                "retry": True,
+            },
+        )
     from .docs_web import create_docs_router
     api.include_router(create_docs_router(app_ctx))
     api.include_router(create_web_router(app_ctx))

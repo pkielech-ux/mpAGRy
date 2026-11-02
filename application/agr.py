@@ -38,9 +38,8 @@ class MPAGR:
         self.logger.display("p0", f"MPAGR {VERSION} start (pid {os.getpid()})", "MAIN")
 
         self.redis_guard = RedisGuard(self.cfg, self.logger)
-        self.r = self.redis_guard.client()
+        self.r = self.redis_guard.client()  # RedisProxy
         prefix = self.cfg.get("redis", {}).get("prefix", "mpagr")
-
         self.state = StateStore(self.r, prefix)
         self.cache = SessionCache(self.r, prefix)
         self.action_log = ActionLog(self.r, prefix)
