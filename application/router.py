@@ -271,6 +271,7 @@ class Router:
             cmd = f"display access-user user-type pppoe username {username} verbose nop"
         return self.parse_access_users(self.send_command(cmd))
 
+    # v28: RX=download (Down), TX=upload (Up) - perspektywa klienta
     def to_pppoe_clients(self, users, client_cls=ClientPPPoE, ip6_network=None) -> dict:
         """AccessUsers -> {pppoe_ip: client_cls}; każdy klient dostaje PEŁNE raw params."""
         ip6_network = ip6_network or _default_ip6_network
@@ -309,14 +310,14 @@ class Router:
             state = (params.get("State") or "").lower()
             tmp.state = "active" if state == "used" else state
 
-            tmp.rx_bytes = _counter(params, "Up bytes number(high,low)") + \
-                           _counter(params, "IPV6 Up bytes number(high,low)")
-            tmp.tx_bytes = _counter(params, "Down bytes number(high,low)") + \
+            tmp.rx_bytes = _counter(params, "Down bytes number(high,low)") + \
                            _counter(params, "IPV6 Down bytes number(high,low)")
-            tmp.rx_pkts = _counter(params, "Up packets number(high,low)") + \
-                          _counter(params, "IPV6 Up packets number(high,low)")
-            tmp.tx_pkts = _counter(params, "Down packets number(high,low)") + \
+            tmp.tx_bytes = _counter(params, "Up bytes number(high,low)") + \
+                           _counter(params, "IPV6 Up bytes number(high,low)")
+            tmp.rx_pkts = _counter(params, "Down packets number(high,low)") + \
                           _counter(params, "IPV6 Down packets number(high,low)")
+            tmp.tx_pkts = _counter(params, "Up packets number(high,low)") + \
+                          _counter(params, "IPV6 Up packets number(high,low)")
             tmp.uptime = _hms_to_seconds(params.get("Online time (h:min:sec)"))
 
             # ---- PEŁNE DANE: wszystko, co zwrócił router ----
