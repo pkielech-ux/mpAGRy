@@ -16,6 +16,7 @@ from .auth import AuthManager
 from .mem import Mem
 from .paths import resolve
 from .web import create_web_router
+from .metrics import metrics_enabled, metrics_open, render_metrics
 
 from redis.exceptions import RedisError
 
@@ -449,6 +450,17 @@ def create_app(app_ctx) -> FastAPI:
         )
     from .docs_web import create_docs_router
     api.include_router(create_docs_router(app_ctx))
+
+    # --------------------------------------------------------------- metryki
+    @api.get("/metrics", include_in_schema=False)
+    def metrics_endpoint(request: Request):
+        if not metrics_enabled(cfg):
+            raise HTTPException(status_code=404, detail="metryki wylaczone")
+        if not metrics_open(cfg):
+            principal_of(request)
+        return Response(content=render_metrics(app_ctx, cfg),
+                        media_type="text/plain; version=0.0.4; charset=utf-8")
+
     api.include_router(create_web_router(app_ctx))
 
     return api

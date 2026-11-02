@@ -81,6 +81,17 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
 /* fix-web-login-v2 */
 #login{display:flex}
 #login.hidden{display:none}
+
+/* v25: wykresy - login nie rozpycha ukladu */
+.grid2{grid-template-columns:repeat(auto-fit,minmax(520px,1fr))}
+.chart .row{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(70px,2.3fr) 112px;
+  gap:8px;align-items:center;margin:3px 0;font-size:11px}
+.chart .lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.chart .val{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+@media (max-width:760px){
+  .grid2{grid-template-columns:1fr}
+  .chart .row{grid-template-columns:minmax(0,1.2fr) 1.4fr 92px}
+}
 </style></head><body>
 <header>
   <b>MPAGR</b>

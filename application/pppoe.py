@@ -210,6 +210,12 @@ class PPP:
             except Exception as exc:
                 self.logger.log("exception", "history: %s" % exc, "PPPoE Watch")
 
+        try:
+            from .history import record as _history_record
+            _history_record(actual, self.config, self.logger)
+        except Exception as exc:
+            self.logger.log("exception", "history_db: %s" % exc, "PPPoE Watch")
+
         allow_missing = not failed_routers and not failed_sources
         if not allow_missing:
             self.logger.display("e1", "niepelnе dane (routers=%s, db=%s) - bez akcji "

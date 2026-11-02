@@ -1,0 +1,22 @@
+# Prometheus – scrape MPAGR
+# Wklej tę sekcję scrape_configs do /etc/prometheus/prometheus.yml
+# lub dołącz plik przez `scrape_config_files:` (Prometheus ≥ 2.43).
+
+scrape_configs:
+  - job_name: mpagr
+    scrape_interval: 30s
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8088"]
+        labels:
+          env: prod
+
+    # Jeśli w data/config.json ustawisz "metrics": {"open": false},
+    # odkomentuj poniższe i stwórz plik z samym kluczem API:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/mpagr_api_key
+
+# Retencja (długa historia metryk) – globalnie w prometheus.yml:
+#   storage.tsdb.retention.time: 90d
