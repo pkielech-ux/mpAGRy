@@ -6,97 +6,274 @@
   "editable": true,
   "graphTooltip": 1,
   "refresh": "30s",
-  "time": { "from": "now-6h", "to": "now" },
-  "annotations": { "list": [] },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "annotations": {
+    "list": []
+  },
   "templating": {
     "list": [
       {
-        "name": "DS", "type": "datasource", "label": "prometheus-mpAGRy",
-        "query": "prometheus-mpAGRy", "current": {}, "hide": 0
+        "name": "DS",
+        "type": "datasource",
+        "label": "Prometheus",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
       },
       {
-        "name": "login", "type": "query", "label": "login",
-        "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-        "query": { "query": "label_values(mpagr_session_download_kbps, login)", "refId": "std" },
-        "refresh": 2, "includeAll": false, "multi": true, "hide": 0
+        "name": "login",
+        "type": "query",
+        "label": "login",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS}"
+        },
+        "query": {
+          "query": "label_values(mpagr_session_download_kbps, login)",
+          "refId": "std"
+        },
+        "refresh": 2,
+        "includeAll": false,
+        "multi": true,
+        "hide": 0
       }
     ]
   },
   "panels": [
     {
-      "id": 1, "type": "timeseries", "title": "download — $login",
-      "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "type": "timeseries",
+      "title": "download — $login",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
       "targets": [
-        { "refId": "A", "legendFormat": "download",
-          "expr": "mpagr_session_download_kbps{login=~\"$login\"}" },
-        { "refId": "B", "legendFormat": "limit (band down)",
-          "expr": "mpagr_session_band_down_kbps{login=~\"$login\"}" }
+        {
+          "refId": "A",
+          "legendFormat": "download",
+          "expr": "mpagr_session_download_kbps{login=~\"$login\"}"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "limit (band down)",
+          "expr": "mpagr_session_band_down_kbps{login=~\"$login\"}"
+        }
       ],
       "fieldConfig": {
-        "defaults": { "unit": "kbps", "min": 0 },
+        "defaults": {
+          "unit": "kbps",
+          "min": 0
+        },
         "overrides": [
-          { "matcher": { "id": "byName", "options": "limit (band down)" },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "limit (band down)"
+            },
             "properties": [
-              { "id": "custom.lineStyle", "value": { "dash": [10, 10], "fill": "dash" } },
-              { "id": "custom.fillOpacity", "value": 0 }
-            ] }
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
         ]
       }
     },
     {
-      "id": 2, "type": "timeseries", "title": "upload — $login",
-      "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "type": "timeseries",
+      "title": "upload — $login",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
       "targets": [
-        { "refId": "A", "legendFormat": "upload",
-          "expr": "mpagr_session_upload_kbps{login=~\"$login\"}" },
-        { "refId": "B", "legendFormat": "limit (band up)",
-          "expr": "mpagr_session_band_up_kbps{login=~\"$login\"}" }
+        {
+          "refId": "A",
+          "legendFormat": "upload",
+          "expr": "mpagr_session_upload_kbps{login=~\"$login\"}"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "limit (band up)",
+          "expr": "mpagr_session_band_up_kbps{login=~\"$login\"}"
+        }
       ],
       "fieldConfig": {
-        "defaults": { "unit": "kbps", "min": 0 },
+        "defaults": {
+          "unit": "kbps",
+          "min": 0
+        },
         "overrides": [
-          { "matcher": { "id": "byName", "options": "limit (band up)" },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "limit (band up)"
+            },
             "properties": [
-              { "id": "custom.lineStyle", "value": { "dash": [10, 10], "fill": "dash" } },
-              { "id": "custom.fillOpacity", "value": 0 }
-            ] }
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
         ]
       }
     },
     {
-      "id": 3, "type": "stat", "title": "sesje w cache",
-      "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 9 },
-      "targets": [ { "refId": "A", "expr": "mpagr_cache_sessions" } ]
+      "id": 3,
+      "type": "stat",
+      "title": "sesje w cache",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpagr_cache_sessions"
+        }
+      ]
     },
     {
-      "id": 4, "type": "stat", "title": "wiek cache [s]",
-      "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 9 },
-      "targets": [ { "refId": "A", "expr": "mpagr_cache_age_seconds" } ],
-      "fieldConfig": { "defaults": { "unit": "s" } }
+      "id": 4,
+      "type": "stat",
+      "title": "wiek cache [s]",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpagr_cache_age_seconds"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      }
     },
     {
-      "id": 5, "type": "stat", "title": "routery UP",
-      "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 9 },
-      "targets": [ { "refId": "A", "expr": "sum(mpagr_router_up)" } ]
+      "id": 5,
+      "type": "stat",
+      "title": "routery UP",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(mpagr_router_up)"
+        }
+      ]
     },
     {
-      "id": 6, "type": "stat", "title": "joby w kolejce",
-      "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 9 },
-      "targets": [ { "refId": "A", "expr": "mpagr_jobs_queued" } ]
+      "id": 6,
+      "type": "stat",
+      "title": "joby w kolejce",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpagr_jobs_queued"
+        }
+      ]
     },
     {
-      "id": 7, "type": "table", "title": "aktywne sesje",
-      "datasource": { "type": "prometheus-mpAGRy", "uid": "${DS}" },
-      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 14 },
-      "targets": [ { "refId": "A", "format": "table", "instant": true,
-                     "expr": "mpagr_session_info" } ],
-      "transformations": [ { "id": "organize", "options": {} } ]
+      "id": 7,
+      "type": "table",
+      "title": "aktywne sesje",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "instant": true,
+          "expr": "mpagr_session_started"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {}
+        }
+      ]
     }
   ]
 }

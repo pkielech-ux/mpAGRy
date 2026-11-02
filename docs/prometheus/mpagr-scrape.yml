@@ -1,22 +1,23 @@
-# Prometheus – scrape MPAGR
-# Wklej tę sekcję scrape_configs do /etc/prometheus/prometheus.yml
-# lub dołącz plik przez `scrape_config_files:` (Prometheus ≥ 2.43).
+# MPAGR scrape - wersja HTTPS (v26)
+# Domyslnie ten plik jest wlaczany przez `scrape_config_files:` w prometheus.yml
+# (Prometheus >= 2.43). Alternatywnie wklej sekcje scrape_configs nizej.
 
 scrape_configs:
   - job_name: mpagr
-    scrape_interval: 30s
-    scrape_timeout: 10s
+    # endpoint MPAGR jest tylko po HTTPS - bez scheme: prometheus probuje HTTP
+    # i dostaje pusta odpowiedz
+    scheme: https
     metrics_path: /metrics
+    # 28 MB / scrape = nawet po TLS zdazyloby timeout przy 10s.
+    # Po wdrozeniu gzip + lean metrics ~2 MB, ale zapas nie zaszkodzi.
+    scrape_interval: 60s
+    scrape_timeout: 120s
+    tls_config:
+      insecure_skip_verify: true          # cert wewnetrzny
+      # Dla weryfikacji po CA:
+      # ca_file: /etc/prometheus/ca.pem
+      # server_name: mpagr.local
     static_configs:
-      - targets: ["127.0.0.1:8088"]
+      - targets: ["192.168.100.70:8088"]
         labels:
           env: prod
-
-    # Jeśli w data/config.json ustawisz "metrics": {"open": false},
-    # odkomentuj poniższe i stwórz plik z samym kluczem API:
-    # authorization:
-    #   type: Bearer
-    #   credentials_file: /etc/prometheus/mpagr_api_key
-
-# Retencja (długa historia metryk) – globalnie w prometheus.yml:
-#   storage.tsdb.retention.time: 90d
