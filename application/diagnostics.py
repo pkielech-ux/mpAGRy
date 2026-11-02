@@ -446,9 +446,9 @@ class Diagnostics:
             result["kv"].append(_kv("Predkosci i ruch", [
                 ("band (router)", client.band_text()),
                 ("band (baza)", _band_text((client.db or {}).get("band"))),
-                ("band (real)", client.rate_text()),
-                ("band (real) ipv4", client.rate_text("ipv4")),
-                ("band (real) ipv6", client.rate_text("ipv6")),
+                ("download/upload (real)", client.rate_text()),
+                ("download/upload (real) ipv4", client.rate_text("ipv4")),
+                ("download/upload (real) ipv6", client.rate_text("ipv6")),
                 ("RX / TX", "%s / %s" % (human_bytes(client.rx_bytes), human_bytes(client.tx_bytes))),
                 ("pakiety RX / TX", "%s / %s" % (client.rx_pkts, client.tx_pkts)),
             ]))

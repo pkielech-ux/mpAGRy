@@ -243,27 +243,43 @@ class ClientPPPoE:
         return self
 
     # -------------------------------------------------------------- predkosci
+    # NE8000 (display access-user ... verbose):
+    #   "Ipv4/6 Realtime speed inbound"  = ruch OD klienta  -> upload
+    #   "Ipv4/6 Realtime speed outbound" = ruch DO klienta  -> download
+    # Klucze w self.rates zachowuja terminologie routera (inbound/outbound),
+    # a tlumaczenie na download/upload robia rate_download/rate_upload.
     def rate(self, family="ipv4", direction="inbound"):
+        """Surowa wartosc z routera [kbps] w terminologii routera."""
         return self.rates.get("%s_%s" % (family, direction))
+
+    def rate_download(self, family="ipv4"):
+        """Realtime download [kbps] = 'outbound' na NE8000 (ruch do klienta)."""
+        return self.rate(family, "outbound")
+
+    def rate_upload(self, family="ipv4"):
+        """Realtime upload [kbps] = 'inbound' na NE8000 (ruch od klienta)."""
+        return self.rate(family, "inbound")
 
     @property
     def download_kbps(self):
-        return (self.rate("ipv4", "inbound") or 0) + (self.rate("ipv6", "inbound") or 0)
+        return ((self.rate_download("ipv4") or 0)
+                + (self.rate_download("ipv6") or 0))
 
     @property
     def upload_kbps(self):
-        return (self.rate("ipv4", "outbound") or 0) + (self.rate("ipv6", "outbound") or 0)
+        return ((self.rate_upload("ipv4") or 0)
+                + (self.rate_upload("ipv6") or 0))
 
     def rate_text(self, family=None):
         if family:
-            down = self.rate(family, "inbound")
-            up = self.rate(family, "outbound")
+            down = self.rate_download(family)
+            up = self.rate_upload(family)
             if down is None and up is None:
                 return "-"
-            return "down %s / up %s kbps" % (down or 0, up or 0)
+            return "download %s / upload %s kbps" % (down or 0, up or 0)
         if not self.rates:
             return "-"
-        return "down %s / up %s kbps" % (self.download_kbps, self.upload_kbps)
+        return "download %s / upload %s kbps" % (self.download_kbps, self.upload_kbps)
 
     def band_pair(self):
         if not self.band:

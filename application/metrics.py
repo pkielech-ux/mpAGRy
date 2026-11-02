@@ -200,9 +200,10 @@ def collect(ctx, config=None):
 
         rates = client.get("rates") or {}
         if rates:
-            dl = sum(_num(rates.get("%s_inbound" % f)) or 0
+            # v27: NE8000 inbound=upload (od klienta), outbound=download (do klienta)
+            dl = sum(_num(rates.get("%s_outbound" % f)) or 0
                      for f in ("ipv4", "ipv6"))
-            ul = sum(_num(rates.get("%s_outbound" % f)) or 0
+            ul = sum(_num(rates.get("%s_inbound" % f)) or 0
                      for f in ("ipv4", "ipv6"))
         else:
             dl, ul = _delta_rate(
