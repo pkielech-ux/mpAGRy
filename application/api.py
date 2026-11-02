@@ -134,6 +134,14 @@ def create_app(app_ctx) -> FastAPI:
     cfg = app_ctx.cfg or {}
     api_cfg = cfg.get("api", {}) or {}
 
+    # v26: gzip (28 MB -> ~2 MB)
+    try:
+        from starlette.middleware.gzip import GZipMiddleware
+        api.add_middleware(GZipMiddleware, minimum_size=2048)
+    except Exception as _exc:
+        logger.display("e3", "gzip middleware: %s" % _exc, "API")
+    
+
     # -------------------------------------------------------------- auth
     def principal_of(request: Request, x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
                      authorization: Optional[str] = Header(None)) -> Optional:
