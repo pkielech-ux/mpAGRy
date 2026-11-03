@@ -120,6 +120,29 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
 <div class="dim" style="margin-top:8px;font-size:11px">konto systemowe Linux (PAM) lub admin lokalny</div>
 </div></div>
 <script>
+
+const GRAFANA={base:'/grafana', dash:'d-solo/mpagr-pppoe/mpagr-e28094-pppoe-per-login',
+               panel:'panel-8', ds:'', ranges:['1h','6h','12h','24h','2d','7d'], def:'24h'};
+
+function grafanaUrl(login,range){
+  const q=new URLSearchParams({from:'now-'+(range||GRAFANA.def),to:'now',
+    timezone:'browser',refresh:'30s',orgId:'1','var-login':login,panelId:GRAFANA.panel});
+  if(GRAFANA.ds) q.set('var-DS',GRAFANA.ds);
+  return GRAFANA.base+'/'+GRAFANA.dash+'?'+q.toString();
+}
+
+function loadGrafana(login){
+  const box=$('#gr'); if(!box) return;
+  const range=window._grRange||GRAFANA.def;
+  const tabs=GRAFANA.ranges.map(r=>'<button class="ghost'+(r===range?' sel':'')+
+    '" data-gr="'+r+'">'+r+'</button>').join('');
+  box.innerHTML='<div class="acts"><span class="dim">Grafana:</span>'+tabs+'</div>'+
+    '<iframe src="'+esc(grafanaUrl(login,range))+'" loading="lazy" '+
+    'style="width:100%;height:280px;border:1px solid var(--bd);border-radius:6px;background:#0d1117"></iframe>';
+  box.querySelectorAll('[data-gr]').forEach(b=>b.onclick=function(){
+    window._grRange=b.dataset.gr; loadGrafana(login);});
+}
+
 const $=(s,r=document)=>(r||document).querySelector(s);
 const esc=v=>(v===null||v===undefined)?'':String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -477,7 +500,7 @@ const views={
     el.innerHTML=`<form id="fcli"><input id="id" placeholder="IP lub login" size="34" required>
       <label class="dim">dni <input id="d" type="number" value="7" min="1" max="120" style="width:74px"></label>
       <label class="dim"><input id="raw" type="checkbox"> RAW z routera</label>
-      <button class="go">pokaż</button></form><div id="out"></div><div id="act"></div>`;
+      <button class="go">pokaż</button></form><div id="out"></div><div id="act"></div><div id="gr"></div>`;
     $('#fcli').onsubmit=runClient;
   },
 
@@ -614,70 +637,91 @@ function clientActions(session, ident){
     <button class="ghost" data-act="timeline" data-ident="${login}">timeline</button>`;
 }
 
+async function loadGrafana(login, range){
+  const box=$('#gr');
+  if(!box) return;
+  if(!login){ box.innerHTML=''; return; }
+  box.innerHTML='<p class="dim">ładowanie wykresów Grafany…</p>';
+  try{
+    const d=await api('/grafana/embed/'+encodeURIComponent(login)+
+                      '?range='+encodeURIComponent(range||'1d'));
+    if(!d || !d.enabled || !(d.panels||[]).length){
+      box.innerHTML='<p class="dim">Grafana: brak paneli w konfiguracji '+
+        '(GET /grafana/panels pokaże dostępne)</p>';
+      return;
+    }
+    const ranges=d.ranges||['1h','6h','12h','1d','2d','7d'];
+    const btns=ranges.map(r=>
+      '<button class="ghost'+(r===d.range?' sel':'')+'" data-gr="'+esc(r)+'">'+esc(r)+'</button>'
+    ).join('');
+    let html='<h3 style="margin-top:14px">Grafana <span class="dim">— '+
+      esc(d.login)+' ('+esc(d.range)+')</span></h3>';
+    html+='<div class="acts">'+btns+'</div><div class="grid2">';
+    d.panels.forEach(p=>{
+      html+='<div class="card"><div class="dim" style="margin-bottom:4px">'+
+        esc(p.title||p.id)+'</div>'+
+        '<iframe src="'+esc(p.iframe)+'" width="'+(p.width||460)+'" height="'+(p.height||210)+'"'+
+        ' frameborder="0" loading="lazy"'+
+        ' style="max-width:100%;border:1px solid #30363d;border-radius:4px"></iframe></div>';
+    });
+    html+='</div>';
+    box.innerHTML=html;
+    box.querySelectorAll('[data-gr]').forEach(btn=>{
+      btn.onclick=()=>loadGrafana(login, btn.dataset.gr);
+    });
+  }catch(e){
+    box.innerHTML='<p class="warn">Grafana: '+esc(e.message||e)+'</p>';
+  }
+}
+
 async function runClient(ev){
   if(ev&&ev.preventDefault) ev.preventDefault();
-
-  const idInput=$('#id');
-  const output=$('#out');
+  const idInput=$('#id'), output=$('#out');
   if(!idInput||!output) return false;
 
-  const ident=(idInput.value||'').trim();
-  if(!ident){
-    output.innerHTML='<p class="warn">Podaj login lub adres IP.</p>';
-    return false;
-  }
+  const ident=idInput.value.trim();
+  if(!ident){ output.innerHTML='<p class="warn">Podaj login lub IP.</p>'; return false; }
 
-  const daysInput=$('#d');
-  const rawInput=$('#raw');
-  const query=new URLSearchParams({
-    days:daysInput ? daysInput.value : '7',
-    include_raw:rawInput ? String(rawInput.checked) : 'false'
+  const q=new URLSearchParams({
+    days: $('#d') ? $('#d').value : '7',
+    include_raw: $('#raw') ? String($('#raw').checked) : 'false'
   });
 
   output.innerHTML='<p class="dim">Ładowanie diagnostyki…</p>';
-
   try{
-    const data=await api(
-      '/diag/client/'+encodeURIComponent(ident)+'?'+query.toString()
-    );
+    const data=await api('/diag/client/'+encodeURIComponent(ident)+'?'+q.toString());
     output.innerHTML='';
     render(data,output);
 
-    const actionBox=$('#act');
-    if(!actionBox) return false;
-
     const session=data.session||{};
-    const login=session.username||ident;
+    const login=session.username||ident;                 /* PRZED loadGrafana() */
     const kind=String(session.router_kind||'').toLowerCase();
 
-    // Accel: telnet. NE8000: dostepne sa RADIUS i SSH.
-    if(kind==='accel'){
-      actionBox.innerHTML=
-        '<div class="acts">'+
-        '<button class="danger" data-act="term" data-login="'+esc(login)+
-        '" data-ip="'+esc(session.pppoe_ip||'')+
-        '" data-method="telnet">Rozłącz przez Telnet</button>'+
-        '<button class="ghost" data-act="timeline" data-ident="'+esc(login)+
-        '">Timeline</button>'+
-        '</div>';
-    }else{
-      actionBox.innerHTML=
-        '<div class="acts">'+
-        '<button class="danger" data-act="term" data-login="'+esc(login)+
-        '" data-ip="'+esc(session.pppoe_ip||'')+
-        '" data-method="radius">Disconnect (RADIUS)</button>'+
-        '<button class="ghost" data-act="term" data-login="'+esc(login)+
-        '" data-ip="'+esc(session.pppoe_ip||'')+
-        '" data-method="ssh">cut access-user (SSH)</button>'+
-        '<button class="ghost" data-act="timeline" data-ident="'+esc(login)+
-        '">Timeline</button>'+
-        '</div>';
+    const box=$('#act');
+    if(box){
+      let html='<div class="acts">';
+      if(kind==='accel'){
+        html+='<button class="danger" data-act="term" data-login="'+esc(login)+
+              '" data-method="telnet">Rozłącz (telnet)</button>';
+      }else{
+        html+='<button class="danger" data-act="term" data-login="'+esc(login)+
+              '" data-method="radius">Disconnect (RADIUS)</button>'+
+              '<button class="ghost" data-act="term" data-login="'+esc(login)+
+              '" data-method="ssh">cut access-user (SSH)</button>';
+      }
+      html+='<button class="ghost" data-act="timeline" data-ident="'+esc(login)+'">Timeline</button>'+
+            '<button class="ghost" data-act="nat444" data-ip="'+esc(session.pppoe_ip||'')+'">NAT444</button>'+
+            '</div>';
+      box.innerHTML=html;
     }
+
+    loadGrafana(login);
   }catch(err){
     output.innerHTML='<pre class="err">'+esc(err.message||err)+'</pre>';
   }
   return false;
 }
+
 
 async function runTimeline(ev){
   if(ev&&ev.preventDefault) ev.preventDefault();

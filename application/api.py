@@ -19,6 +19,7 @@ from .web import create_web_router
 from .metrics import metrics_enabled, metrics_open, render_metrics
 
 from redis.exceptions import RedisError
+from .grafana_proxy import create_grafana_router
 
 
 
@@ -433,6 +434,108 @@ def create_app(app_ctx) -> FastAPI:
             raise HTTPException(status_code=404, detail="nieznany job_id")
         return found
 
+
+    # -------------------------------------------------------------- grafana
+    @api.get("/grafana/config", dependencies=[read])
+    def grafana_config():
+        g = cfg.get("grafana") or {}
+        return {"enabled": bool(g.get("enabled", False)),
+                "url": g.get("url"),
+                "dashboard_uid": g.get("dashboard_uid"),
+                "dashboard_slug": g.get("dashboard_slug"),
+                "datasource_uid": g.get("datasource_uid"),
+                "org_id": g.get("org_id", 1),
+                "ranges": g.get("ranges") or ["1h", "6h", "12h", "1d", "2d", "7d"],
+                "default_range": g.get("default_range") or "1d",
+                "refresh": g.get("refresh") or "30s",
+                "panels": g.get("panels") or []}
+
+    @api.get("/grafana/panels", dependencies=[read])
+    def grafana_panels():
+        import urllib.request
+        g = cfg.get("grafana") or {}
+        base = (g.get("url") or "").rstrip("/")
+        token = g.get("api_key") or ""
+        uid = g.get("dashboard_uid") or ""
+        if not (base and token and uid):
+            raise HTTPException(status_code=500,
+                                detail="brak grafana.url/api_key/dashboard_uid")
+        req = urllib.request.Request(
+            "%s/api/dashboards/uid/%s" % (base, uid),
+            headers={"Authorization": "Bearer " + token,
+                     "Accept": "application/json"})
+        try:
+            payload = json.loads(urllib.request.urlopen(req, timeout=6).read())
+        except Exception as exc:
+            raise HTTPException(status_code=502,
+                                detail="grafana: %s: %s"
+                                % (type(exc).__name__, exc))
+        panels = []
+
+        def walk(items):
+            for item in (items or []):
+                if item.get("type") == "row":
+                    walk(item.get("panels"))
+                    continue
+                if item.get("type") in ("timeseries", "graph", "stat", "table"):
+                    panels.append({"id": str(item.get("id")),
+                                   "title": item.get("title"),
+                                   "type": item.get("type")})
+        walk((payload.get("dashboard") or {}).get("panels"))
+        return {"dashboard": (payload.get("dashboard") or {}).get("title"),
+                "uid": uid, "count": len(panels), "panels": panels}
+
+    @api.get("/grafana/embed/{login}", dependencies=[read])
+    def grafana_embed(login: str, range: str = "1d"):
+        import time as _t
+        from urllib.parse import quote
+
+        g = cfg.get("grafana") or {}
+        if not g.get("enabled"):
+            raise HTTPException(status_code=404, detail="Grafana wylaczona")
+        if not g.get("url") or not g.get("dashboard_uid"):
+            raise HTTPException(status_code=500,
+                                detail="brak grafana.url/dashboard_uid w config")
+
+        base = str(g["url"]).rstrip("/")
+        uid = str(g["dashboard_uid"])
+        slug = str(g.get("dashboard_slug") or uid)
+        ds = str(g.get("datasource_uid") or "")
+        org = int(g.get("org_id") or 1)
+        refresh = str(g.get("refresh") or "30s")
+
+        ranges_map = {"1h": 3600, "6h": 6 * 3600, "12h": 12 * 3600,
+                      "1d": 86400, "2d": 2 * 86400, "7d": 7 * 86400}
+        picked = str(range).lower()
+        if picked not in ranges_map:
+            picked = str(g.get("default_range") or "1d")
+            if picked not in ranges_map:
+                picked = "1d"
+        seconds = ranges_map[picked]
+
+        to_ms = int(_t.time() * 1000)
+        from_ms = to_ms - seconds * 1000
+        user_login = str(login).strip()
+
+        panels = []
+        for panel in (g.get("panels") or []):
+            pid = str(panel.get("id") or "")
+            if not pid:
+                continue
+            iframe = ("%s/d-solo/%s/%s?orgId=%d&from=%d&to=%d&timezone=browser"
+                      "&refresh=%s&var-DS=%s&var-login=%s&panelId=%s"
+                      % (base, uid, slug, org, from_ms, to_ms, refresh,
+                         quote(ds, safe=""), quote(user_login, safe=""),
+                         quote(pid, safe="")))
+            panels.append({"id": pid,
+                           "title": panel.get("title") or ("panel %s" % pid),
+                           "width": int(panel.get("width") or 460),
+                           "height": int(panel.get("height") or 210),
+                           "iframe": iframe})
+        return {"enabled": True, "url": base, "range": picked,
+                "login": user_login, "from_ms": from_ms, "to_ms": to_ms,
+                "ranges": list(ranges_map.keys()), "panels": panels}
+
     # -------------------------------------------------------------- mem
     @api.get("/mem", dependencies=[read])
     def mem():
@@ -470,6 +573,7 @@ def create_app(app_ctx) -> FastAPI:
                         media_type="text/plain; version=0.0.4; charset=utf-8")
 
     api.include_router(create_web_router(app_ctx))
+    api.include_router(create_grafana_router(app_ctx, read))
 
     return api
 

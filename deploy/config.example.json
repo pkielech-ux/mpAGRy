@@ -201,5 +201,45 @@
     "isas": { "driver": "pgsql",
               "dsn": "user=isas password=${MPAGR_ISAS_DB_PASSWORD} dbname=isas host=192.168.100.159 connect_timeout=10",
               "connect_timeout": 10 }
-  }
+  },
+  "grafana": {
+    "public_path": "/grafana",
+    "upstream": "https://192.168.100.125:3000",
+    "upstream_subpath": "/grafana",
+    "tls_verify": false,
+    "ca_file": null,
+    "timeout": 15,
+    "auth": { "mode": "none" },
+    "enabled": true,
+
+    "url": "https://192.168.100.125:3000",
+    "api_key": "KLUCZ_API",
+    "org_id": 1,
+    "dashboard_uid": "mpagr-pppoe",
+    "dashboard_slug": "mpagr-e28094-pppoe-per-login",
+    "datasource_uid": "fg330pfcpgt1cb",
+    "ranges": [
+      "1h",
+      "6h",
+      "12h",
+      "1d",
+      "2d",
+      "7d"
+    ],
+    "default_range": "1d",
+    "refresh": "30s",
+    "panels": [
+      {
+        "id": "1",
+        "title": "download",
+        "width": 460,
+        "height": 210
+      },
+      {
+        "id": "2",
+        "title": "upload",
+        "width": 460,
+        "height": 210
+      }
+    ]
 }
