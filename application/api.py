@@ -359,6 +359,33 @@ def create_app(app_ctx) -> FastAPI:
                active_only: bool = False):
         return diag.nat444(ip, days=days, limit=limit, active_only=active_only)
 
+    @api.get("/nat444/find", dependencies=[read])
+    def nat444_find(public_ip: str, port: int, when: Optional[str] = None,
+                    raw: bool = False):
+        """Kto mial public_ip:port w danym momencie (funkcja MySQL nat444_find)."""
+        payload = diag.nat444_port(public_ip, port, when, mode="find")
+        if raw:
+            return _slim_nat444(payload)
+        return payload
+
+    @api.get("/nat444/lookup", dependencies=[read])
+    def nat444_lookup(public_ip: str, port: int, when: Optional[str] = None,
+                      limit: int = Query(50, le=2000), raw: bool = False):
+        """Wszystkie przypisania portu w danym momencie (procedura nat444_lookup)."""
+        payload = diag.nat444_port(public_ip, port, when, mode="lookup", limit=limit)
+        if raw:
+            return _slim_nat444(payload)
+        return payload
+
+    @api.get("/nat444/session/{session_id}", dependencies=[read])
+    def nat444_session(session_id: str, limit: int = Query(200, le=2000),
+                       raw: bool = False):
+        """Przypisania portow NAT444 dla Acct-Session-Id."""
+        payload = diag.nat444_session(session_id, limit=limit)
+        if raw:
+            return _slim_nat444(payload)
+        return payload
+
     # -------------------------------------------------------------- logi
     @api.get("/log", dependencies=[read])
     def log(limit: int = 200):
@@ -577,6 +604,14 @@ def create_app(app_ctx) -> FastAPI:
 
     return api
 
+def _slim_nat444(payload):
+    """Wersja bez warstwy prezentacji - dla automatow (skrypty, librenms itp.)."""
+    return {"public_ip": payload.get("public_ip"), "port": payload.get("port"),
+            "when": payload.get("when"), "session_id": payload.get("session_id"),
+            "session": payload.get("session_id"),
+            "found": payload.get("found"), "count": payload.get("count"),
+            "source": payload.get("source"), "rows": payload.get("rows"),
+            "notes": payload.get("notes"), "error": payload.get("error")}
 
 def _job_response(job: dict):
     if job is None:

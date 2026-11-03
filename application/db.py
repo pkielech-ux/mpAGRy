@@ -54,6 +54,51 @@ import re
 DB_BAND_DOWN = 5   # indeks kolumny mir2_in
 DB_BAND_UP = 6     # indeks kolumny mir2_out
 
+NAT444_LOOKUP_SQL = (
+    "SELECT AcctSessionId, FramedIPAddress, NATPublicAddress, NATStartPort, "
+    "NATEndPort, NATStartTime, NATStopTime, NATUpdateTime, "
+    "CASE WHEN NATStopTime IS NULL THEN 'ACTIVE' ELSE 'CLOSED' END AS stan "
+    "FROM nat444log "
+    "WHERE NATPublicAddress = %s AND NATStartTime <= %s "
+    "AND (NATStopTime IS NULL OR NATStopTime >= %s) "
+    "AND CAST(NATStartPort AS UNSIGNED) <= %s "
+    "AND CAST(NATEndPort   AS UNSIGNED) >= %s "
+    "ORDER BY NATStartTime DESC LIMIT %s")
+
+NAT444_FIND_SQL = (
+    "SELECT AcctSessionId FROM nat444log "
+    "WHERE NATPublicAddress = %s AND NATStartTime <= %s "
+    "AND (NATStopTime IS NULL OR NATStopTime >= %s) "
+    "AND CAST(NATStartPort AS UNSIGNED) <= %s "
+    "AND CAST(NATEndPort   AS UNSIGNED) >= %s "
+    "ORDER BY NATStartTime DESC LIMIT 1")
+
+
+def parse_moment(value=None):
+    """'2026-10-27 11:13:00' | '2026-10-27T11:13' | datetime | None (=teraz)."""
+    if value in (None, ""):
+        return datetime.now().replace(microsecond=0)
+    if isinstance(value, datetime):
+        return value.replace(microsecond=0)
+    text = str(value).strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    raise ValueError("zly format czasu %r (oczekiwano YYYY-MM-DD HH:MM:SS)"
+                     % (value,))
+
+
+def parse_port(value):
+    try:
+        port = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError("port musi byc liczba (1..65535)")
+    if not 1 <= port <= 65535:
+        raise ValueError("port poza zakresem 1..65535: %s" % port)
+    return port
+
 class DBConn:
     """Połączenie z auto-reconnectem (mysql-connector: 'MySQL Connection not available')."""
 
@@ -198,6 +243,50 @@ class DBConn:
                 except Exception:
                     pass
                 self._conn = None
+
+    def call_procedure(self, name, params=(), dict_rows=True):
+        """CALL name(%s,...) -> lista wierszy (wszystkie wynikowe zestawy)."""
+        with self._lock:
+            conn = self.ensure()
+            if conn is None:
+                raise ConnectionError(f"{self.name}: brak polaczenia")
+            cursor = None
+            try:
+                cursor = conn.cursor()
+                placeholders = ",".join(["%s"] * len(params))
+                cursor.execute("CALL %s(%s)" % (name, placeholders), tuple(params))
+                rows = []
+                stored = getattr(cursor, "stored_results", None)
+                if callable(stored):
+                    for result in stored():  # zuzyl wszystkie zestawy
+                        columns = [c[0] for c in result.description or []]
+                        for row in result.fetchall():
+                            rows.append(dict(zip(columns, row)) if dict_rows
+                                        else list(row))
+                    return rows
+                if cursor.description:
+                    columns = [c[0] for c in cursor.description]
+                    for row in cursor.fetchall():
+                        rows.append(dict(zip(columns, row)) if dict_rows
+                                    else list(row))
+                return rows
+            except Exception as exc:
+                if self._is_conn_error(exc):
+                    self.drop()
+                raise
+            finally:
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except Exception:
+                        pass
+
+    def call_function(self, name, params=(), alias="value"):
+        """SELECT name(%s,...) -> skalarna wartosc (albo None)."""
+        placeholders = ",".join(["%s"] * len(params))
+        rows = self.query("SELECT %s(%s) AS %s" % (name, placeholders, alias),
+                          tuple(params))
+        return rows[0][0] if rows else None
 
 class DB:
     def __init__(self, config=None, logger=None):
@@ -511,6 +600,117 @@ class DB:
             self.logger.display("err", f"nat444log/session: {exc}", "DB")
             return []
         return [self._nat444_row(row) for row in rows]
+
+    # ------------------------------------------------------------------ NAT444: szukanie po porcie
+    @staticmethod
+    def _mysql_error_code(exc):
+        code = getattr(exc, "errno", None)
+        if code is None:
+            args = getattr(exc, "args", ())
+            if args and isinstance(args[0], int):
+                code = args[0]
+        return code
+
+    def nat444_find(self, public_ip, port, when=None):
+        """Funkcja MySQL nat444_find() -> kto mial public_ip:port w danym momencie."""
+        public_ip = str(public_ip or "").strip()
+        if not public_ip:
+            raise ValueError("brak publicznego IP (NATPublicAddress)")
+        port = parse_port(port)
+        moment = parse_moment(when)
+        conn = self.conn("radius")
+
+        source, session_id = "function", None
+        try:
+            session_id = conn.call_function("nat444_find",
+                                            (public_ip, port, moment),
+                                            alias="session_id")
+        except Exception as exc:
+            if self._mysql_error_code(exc) not in (1305, 1064, 1370):
+                raise
+            source = "sql"
+            rows = conn.query(NAT444_FIND_SQL,
+                              (public_ip, moment, moment, port, port))
+            session_id = rows[0][0] if rows else None
+
+        return {"public_ip": public_ip, "port": port,
+                "when": moment.strftime("%Y-%m-%d %H:%M:%S"),
+                "session_id": session_id, "found": session_id is not None,
+                "source": source}
+
+    def nat444_lookup(self, public_ip, port, when=None, limit=50):
+        """Procedura MySQL nat444_lookup() -> wszystkie nakladajace sie przypisania."""
+        public_ip = str(public_ip or "").strip()
+        if not public_ip:
+            raise ValueError("brak publicznego IP (NATPublicAddress)")
+        port = parse_port(port)
+        moment = parse_moment(when)
+        limit = max(1, min(int(limit or 50), 2000))
+        conn = self.conn("radius")
+
+        source, rows = "procedure", None
+        try:
+            rows = conn.call_procedure("nat444_lookup",
+                                       (public_ip, port, moment))
+        except Exception as exc:
+            if self._mysql_error_code(exc) not in (1305, 1064, 1318):
+                raise
+            source = "sql"
+        if rows is None:
+            rows = conn.query_dict(NAT444_LOOKUP_SQL,
+                                   (public_ip, moment, moment, port, port, limit))
+
+        out = []
+        for row in (rows or [])[:limit]:
+            item = self._nat444_lookup_row(row, port)
+            if item:
+                out.append(item)
+        return {"public_ip": public_ip, "port": port,
+                "when": moment.strftime("%Y-%m-%d %H:%M:%S"),
+                "count": len(out), "rows": out, "source": source,
+                "found": bool(out)}
+
+    def nat444_session(self, session_id, limit=200):
+        """Wszystkie przypisania portow dla Acct-Session-Id (krok dalej z wyniku)."""
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            raise ValueError("brak Acct-Session-Id")
+        rows = self.nat444_by_session(session_id, limit=int(limit or 200))
+        return {"session_id": session_id, "count": len(rows), "rows": rows,
+                "source": "table"}
+
+    @classmethod
+    def _nat444_lookup_row(cls, row, port=None):
+        """Wiersz procedury/funkcji -> ujednolicony dict (jak _nat444_row)."""
+        if not row:
+            return None
+        if isinstance(row, dict):
+            get = row.get
+        else:
+            keys = ("AcctSessionId", "FramedIPAddress", "NATPublicAddress",
+                    "NATStartPort", "NATEndPort", "NATStartTime", "NATStopTime",
+                    "NATUpdateTime", "stan")
+            get = dict(zip(keys, row)).get
+
+        base = cls._nat444_row({
+            "AcctSessionId": get("AcctSessionId"),
+            "FramedIPAddress": get("FramedIPAddress"),
+            "NATPublicAddress": get("NATPublicAddress"),
+            "NATStartPort": get("NATStartPort"),
+            "NATEndPort": get("NATEndPort"),
+            "NATStartTime": get("NATStartTime"),
+            "NATStopTime": get("NATStopTime"),
+            "NATUpdateTime": get("NATUpdateTime"),
+        })
+        base["stan"] = get("stan") or ("ACTIVE" if base["active"] else "CLOSED")
+        if port is not None:
+            try:
+                base["in_range"] = (int(str(base["port_start"])) <= int(port)
+                                    <= int(str(base["port_end"])))
+            except (TypeError, ValueError):
+                base["in_range"] = None
+        return base
+
 
     # ------------------------------------------------------------------ NAT 1:1 / 1:N
     def nat1n_actual(self, internal_ip, limit=10):

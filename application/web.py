@@ -516,11 +516,23 @@ const views={
   },
 
   nat444: async el=>{
-    el.innerHTML=`<form id="fnat"><input id="ip" placeholder="IP klienta (framed)" size="22" required>
-      <label class="dim">dni <input id="d" type="number" value="7" min="1" max="120" style="width:74px"></label>
-      <label class="dim"><input id="act" type="checkbox"> tylko aktywne</label>
-      <button class="go">szukaj</button></form><div id="out"></div>`;
+    el.innerHTML=`<form id="fnat">
+      <select id="nmode">
+        <option value="client">po IP klienta</option>
+        <option value="find">publiczny IP + port → find</option>
+        <option value="lookup">publiczny IP + port → lookup</option>
+      </select>
+      <input id="ip" placeholder="FramedIPAddress klienta" size="18">
+      <input id="pip" placeholder="publiczny IP (NATPublicAddress)" size="20">
+      <input id="port" placeholder="port" size="7">
+      <input id="when" placeholder="2026-10-27 11:13:00 (puste = teraz)" size="28">
+      <label class="dim" id="dlab">dni <input id="d" type="number" value="7" min="1" max="120" style="width:74px"></label>
+      <label class="dim" id="actlab"><input id="act" type="checkbox"> tylko aktywne</label>
+      <button class="go">szukaj</button></form>
+      <p class="dim" id="nhint"></p><div id="out"></div>`;
     $('#fnat').onsubmit=runNat;
+    $('#nmode').onchange=natModeSync;
+    natModeSync();
   },
 
   actions: async el=>{
@@ -740,14 +752,81 @@ async function runTimeline(ev){
   }catch(e){ out.innerHTML=`<pre class="err">${esc(e.message)}</pre>`; }
   return false;
 }
+const NAT_COLS=[['public_ip','publiczny IP'],['ports','porty'],
+  ['framed_ip','FramedIPAddress'],['session_id','Acct-Session-Id'],
+  ['start','od'],['stop','do'],['stan','stan'],['minutes','min']];
+
+function natModeSync(){
+  const mode=($('#nmode')&&$('#nmode').value)||'client';
+  const isPort=(mode==='find'||mode==='lookup');
+  const show=(id,on)=>{const e=$('#'+id); if(e) e.style.display=on?'':'none';};
+  show('ip',!isPort); show('dlab',!isPort); show('actlab',!isPort);
+  show('pip',isPort); show('port',isPort); show('when',isPort);
+  const hint=$('#nhint');
+  if(hint) hint.textContent = isPort
+    ? 'Szuka FramedIPAddress i Acct-Session-Id dla pary publiczny IP + port w podanym momencie ('
+      +(mode==='find'?'funkcja MySQL nat444_find':'procedura MySQL nat444_lookup')
+      +'). Puste pole czasu = teraz.'
+    : 'Wszystkie przypisania publicznego IP i portów dla adresu klienta (FramedIPAddress).';
+}
+
+function natRender(el,d){
+  el.innerHTML='';
+  if(d&&d.error) el.insertAdjacentHTML('beforeend',`<pre class="err">${esc(d.error)}</pre>`);
+  ((d&&d.kv)||[]).forEach(b=>el.insertAdjacentHTML('beforeend',
+    `<h3>${esc(b.title)}</h3><div class="kv">`+
+    (b.items||[]).map(p=>`<div>${esc(p[0])}</div><div>${esc(p[1])}</div>`).join('')+'</div>'));
+  const rows=(d&&d.rows)||[];
+  el.insertAdjacentHTML('beforeend',
+    `<h3>${esc((d&&d.title)||'wynik')} — ${d&&d.count!==undefined?d.count:rows.length}</h3>`);
+  if(!rows.length){
+    el.insertAdjacentHTML('beforeend','<p class="dim">(brak przypisania w podanym momencie)</p>');
+  }else{
+    let html='<table><thead><tr>'+
+      NAT_COLS.map(c=>`<th${c[0]==='minutes'?' class="r"':''}>${esc(c[1])}</th>`).join('')+
+      '<th class="c">akcje</th></tr></thead><tbody>';
+    rows.forEach(r=>{
+      const stan=r.stan||(r.active?'ACTIVE':'CLOSED');
+      html+=`<tr><td>${esc(r.public_ip)}</td><td>${esc(r.ports)}</td>`+
+        `<td>${esc(r.framed_ip)}</td><td>${esc(r.session_id)}</td>`+
+        `<td>${esc(r.start)}</td><td>${esc(r.stop||'—')}</td>`+
+        `<td class="${r.active?'ok':'dim'}">${esc(stan)}</td>`+
+        `<td class="r">${esc(r.minutes===null||r.minutes===undefined?'-':r.minutes)}</td>`+
+        `<td class="c">`+
+        (r.framed_ip?`<button class="icon" data-act="client" data-ident="${esc(r.framed_ip)}" title="client show ${esc(r.framed_ip)}">${ICON.diag}</button>`:'')+
+        (r.session_id?`<button class="icon" data-act="natsess" data-id="${esc(r.session_id)}" title="przypisania portów tej sesji">${ICON.time}</button>`:'')+
+        `</td></tr>`;
+    });
+    el.insertAdjacentHTML('beforeend',html+'</tbody></table>');
+  }
+  ((d&&d.notes)||[]).forEach(n=>el.insertAdjacentHTML('beforeend',`<p class="dim">${esc(n)}</p>`));
+}
 
 async function runNat(ev){
   if(ev&&ev.preventDefault) ev.preventDefault();
-  const out=$('#out'); out.innerHTML='<p class="dim">ładowanie…</p>';
+  const out=$('#out'); if(!out) return false;
+  const mode=($('#nmode')&&$('#nmode').value)||'client';
+  out.innerHTML='<p class="dim">ładowanie…</p>';
   try{
-    const q=new URLSearchParams({ip:$('#ip').value.trim(),days:$('#d').value,active_only:$('#act').checked});
-    const d=await api('/nat444?'+q.toString());
-    out.innerHTML=''; render(d,out);
+    if(mode==='client'){
+      const ip=($('#ip').value||'').trim();
+      if(!ip){ out.innerHTML='<p class="warn">podaj FramedIPAddress</p>'; return false; }
+      const q=new URLSearchParams({ip:ip,days:$('#d').value,
+                                   active_only:$('#act').checked});
+      const d=await api('/nat444?'+q.toString());
+      out.innerHTML=''; render(d,out);
+      return false;
+    }
+    const pip=($('#pip').value||'').trim(), port=($('#port').value||'').trim();
+    if(!pip||!port){
+      out.innerHTML='<p class="warn">podaj publiczny IP i port</p>';
+      return false;
+    }
+    const q=new URLSearchParams({public_ip:pip,port:port});
+    const when=($('#when').value||'').trim();
+    if(when) q.set('when',when);
+    const d=await api('/nat444/'+(mode==='find'?'find':'lookup')+'?'+q.toString());
+    natRender(out,d);
   }catch(e){ out.innerHTML=`<pre class="err">${esc(e.message)}</pre>`; }
   return false;
 }
@@ -838,7 +917,11 @@ function gotoView(name){
   if(b) b.click();
 }
 function gotoTimeline(ident){ gotoView('timeline'); setTimeout(()=>{$('#id').value=ident;runTimeline(null);},60); }
-function gotoNat(ip){ gotoView('nat444'); setTimeout(()=>{$('#ip').value=ip;runNat(null);},60); }
+function gotoNat(ip){ gotoView('nat444'); setTimeout(()=>{
+  if($('#nmode')) $('#nmode').value='client';
+  if(typeof natModeSync==='function') natModeSync();
+  if($('#ip')) $('#ip').value=ip;
+  runNat(null);},60); }
 function gotoClient(ident){ gotoView('client'); setTimeout(()=>{$('#id').value=ident;runClient(null);},60); }
 
 function bindNav(){
@@ -886,6 +969,12 @@ document.addEventListener('click',async ev=>{
   }else if(act==='client'){ gotoClient(el.dataset.ident); }
   else if(act==='timeline'){ gotoTimeline(el.dataset.ident); }
   else if(act==='nat444'){ gotoNat(el.dataset.ip); }
+   else if(act==='natsess'){
+    try{
+      const d=await api('/nat444/session/'+encodeURIComponent(el.dataset.id));
+      const box=document.createElement('div'); natRender(box,d); openModal(box.innerHTML);
+    }catch(e){ toast(`<span class="err">${esc(e.message)}</span>`,'err'); }
+  }
   else if(act==='action'){ await showAction(el.dataset.id); }
 });
 

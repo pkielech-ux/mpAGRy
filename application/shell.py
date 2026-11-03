@@ -59,6 +59,9 @@ HELP_ROWS = [
     ["client show <ip|login> [--days N] [--raw]", "pelna diagnostyka"],
     ["client history <ip|login> [--days N] [--limit N] [--active]", "radacct"],
     ["client nat444 <ip> [--days N] [--active]", "NAT444 (public IP + porty)"],
+    ["nat444 find <public_ip> <port> [czas]", "kto mial public_ip:port (MySQL nat444_find)"],
+    ["nat444 lookup <public_ip> <port> [czas]", "wszystkie przypisania portu (MySQL nat444_lookup)"],
+    ["nat444 session <Acct-Session-Id>", "przypisania portow jednej sesji"],
     ["client timeline <ip|login> [--days N]", "os czasu (sesje, adresacje, NAT)"],
     ["actions [N]", "lista akcji COA/Disconnect"],
     ["action <id>", "szczegoly jednej akcji"],
@@ -247,6 +250,8 @@ class Shell:
                     ["rola", getattr(self.principal, "role", "-")],
                     ["team", getattr(self.principal, "team", "-")],
                 ]}], "tables": []})
+            elif cmd == "nat444":
+                self._nat444(tokens[1:])
             elif cmd == "clear":
                 os.system("clear")
             elif cmd == "status":
@@ -328,6 +333,53 @@ class Shell:
                 ["pppoe terminate <pole> <fraza> [router] [--ssh]", "rozlacz"],
             ], title="pppoe", width=self._width()))
 
+    @staticmethod
+    def _join_time(tokens):
+        """['2026-10-27','11:13:00'] -> '2026-10-27 11:13:00'; ['...T...'] -> jak jest."""
+        tokens = [t for t in (tokens or []) if t]
+        if not tokens:
+            return None
+        if len(tokens) >= 2 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", tokens[0]):
+            return tokens[0] + " " + tokens[1]
+        return tokens[0]
+
+    def _nat444(self, args):
+        flags, rest = self._flags(args)
+        opts, plain = self._opts(rest)
+        if not plain:
+            print(render(["polecenie", "opis"], [
+                ["nat444 <ip> [--days N] [--active]",
+                 "przypisania portow klienta (FramedIPAddress)"],
+                ["nat444 find <public_ip> <port> [czas]",
+                 "kto mial port (funkcja MySQL nat444_find)"],
+                ["nat444 lookup <public_ip> <port> [czas]",
+                 "wszystkie przypisania portu (procedura MySQL)"],
+                ["nat444 session <Acct-Session-Id>",
+                 "przypisania portow jednej sesji"],
+            ], title="nat444", width=self._width()))
+            return
+
+        action = plain[0].lower()
+        if action in ("find", "lookup"):
+            if len(plain) < 3:
+                print("  nat444 %s <public_ip> <port> [YYYY-MM-DD HH:MM:SS]" % action)
+                return
+            self._emit(self.diag.nat444_port(
+                plain[1], plain[2], self._join_time(plain[3:]),
+                mode=action, limit=opts.get("limit") or 50))
+            return
+
+        if action == "session":
+            if len(plain) < 2:
+                print("  nat444 session <Acct-Session-Id>")
+                return
+            self._emit(self.diag.nat444_session(plain[1],
+                                                limit=opts.get("limit") or 200))
+            return
+
+        self._emit(self.diag.nat444(plain[0], days=opts.get("days"),
+                                    active_only="active" in flags))
+
     def _client(self, args):
         sub = args[0].lower() if args else "help"
         flags, rest = self._flags(args[1:])
@@ -346,11 +398,8 @@ class Shell:
                                          limit=opts.get("limit"),
                                          active_only="active" in flags))
         elif sub == "nat444":
-            if not plain:
-                print("  client nat444 <ip> [--days N] [--active]")
-                return
-            self._emit(self.diag.nat444(plain[0], days=opts.get("days"),
-                                        active_only="active" in flags))
+            self._nat444(args[1:])
+
         elif sub == "timeline":
             if not plain:
                 print("  client timeline <ip|login> [--days N]")
@@ -419,10 +468,13 @@ class Shell:
             "help": None, "status": None, "clear": None, "exit": None, "log": None,
             "history": None, "actions": None, "action": None, "router": None,
             "whoami": None, "refresh": routers,
+            "nat444": {"find": None, "lookup": None, "session": None},
+            "client": {"show": None, "history": None, "nat444":
+                {"find": None, "lookup": None, "session": None},
+                       "timeline": None},
             "pppoe": {"stats": None, "show": fields,
                       "terminate": {"login": None, "username": None, "ip": None,
                                     "client": None, "mac": None}},
-            "client": {"show": None, "history": None, "nat444": None, "timeline": None},
         })
 
     def _welcome(self):

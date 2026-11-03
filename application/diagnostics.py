@@ -497,6 +497,137 @@ class Diagnostics:
                 "tables": [_table("NAT444 dla %s" % ip, NAT444_COLS, rows,
                                   align=NAT444_ALIGN)], "rows": rows}
 
+    # ------------------------------------------------------------ NAT444: publiczny IP + port + czas
+    def nat444_port(self, public_ip, port, when=None, mode="both", limit=50):
+        """Kto mial public_ip:port w danym momencie.
+
+        mode: both (find + lookup) | find | lookup
+        """
+        from .db import parse_moment, parse_port
+
+        result = {"title": "NAT444 %s:%s" % (public_ip, port), "count": 0,
+                  "found": False, "session_id": None, "rows": [],
+                  "kv": [], "tables": [], "notes": [], "show_count": True}
+        try:
+            public_ip = str(public_ip or "").strip()
+            if not public_ip:
+                raise ValueError("podaj publiczny adres IP (NATPublicAddress)")
+            port = parse_port(port)
+            moment = parse_moment(when)
+        except ValueError as exc:
+            result["error"] = str(exc)
+            return result
+
+        moment_text = moment.strftime("%Y-%m-%d %H:%M:%S")
+        result.update(public_ip=public_ip, port=port, when=moment_text)
+
+        errors, notes, find_out, rows, source = [], [], None, [], None
+        if mode in ("both", "find"):
+            try:
+                find_out = self.ctx.db.nat444_find(public_ip, port, moment)
+                if find_out.get("source") == "sql":
+                    notes.append("nat444_find() niedostepna - uzyto SQL zastepczego")
+            except Exception as exc:
+                errors.append("nat444_find(): %s: %s" % (type(exc).__name__, exc))
+        if mode in ("both", "find", "lookup"):
+            try:
+                lookup_out = self.ctx.db.nat444_lookup(public_ip, port, moment,
+                                                       limit=int(limit or 50))
+                rows = (lookup_out or {}).get("rows") or []
+                source = (lookup_out or {}).get("source")
+                if source == "sql":
+                    notes.append("nat444_lookup() niedostepna - uzyto SQL zastepczego")
+            except Exception as exc:
+                errors.append("nat444_lookup(): %s: %s" % (type(exc).__name__, exc))
+
+        session_id = (find_out or {}).get("session_id")
+        result["session_id"] = session_id
+        result["rows"] = rows
+        result["count"] = len(rows)
+        result["found"] = bool(session_id) or bool(rows)
+        result["source"] = source or (find_out or {}).get("source")
+
+        detail = None
+        if session_id:
+            detail = next((r for r in rows if r.get("session_id") == session_id), None)
+        if detail is None and rows:
+            detail = rows[0]
+
+        items = [("publiczny IP", public_ip),
+                 ("port", port),
+                 ("moment", moment_text + ("" if when else "  (teraz)")),
+                 ("warunek", "NATStartTime <= moment <= NATStopTime (NULL = aktywne)")]
+        if find_out is not None:
+            items.append(("nat444_find()", session_id or "brak przypisania"))
+        if detail is not None:
+            items += [("Acct-Session-Id", detail.get("session_id") or "-"),
+                      ("FramedIPAddress", detail.get("framed_ip") or "-"),
+                      ("zakres portow", detail.get("ports") or "-"),
+                      ("okno", "%s → %s" % (detail.get("start") or "-",
+                                            detail.get("stop") or "nadal aktywne")),
+                      ("stan", detail.get("stan") or "-")]
+        result["kv"].append(_kv("Zapytanie i wynik", items))
+
+        columns = ["public_ip", "ports", "framed_ip", "session_id", "start", "stop",
+                   "stan", "minutes"]
+        table_rows = [[r.get("public_ip"), r.get("ports"), r.get("framed_ip"),
+                       r.get("session_id"), r.get("start"), r.get("stop") or "-",
+                       r.get("stan") or ("ACTIVE" if r.get("active") else "CLOSED"),
+                       r.get("minutes")] for r in rows]
+        result["tables"].append(_table(
+            "nat444_lookup(): %s:%s @ %s (%s)" % (public_ip, port, moment_text,
+                                                  len(table_rows)),
+            columns, table_rows, align={"minutes": "r"},
+            note="dalej: 'client show <FramedIPAddress>' · "
+                 "'nat444 session <Acct-Session-Id>'"))
+
+        if notes:
+            result["notes"].extend(notes)
+        if errors:
+            result["notes"].extend(errors)
+            if not result["found"]:
+                result["error"] = "; ".join(errors)
+        if not result["found"] and not errors:
+            result["notes"].append(
+                "port %s nie byl przypisany na %s w %s - sprawdz date/czas "
+                "albo inny publiczny IP" % (port, public_ip, moment_text))
+        return result
+
+    def nat444_session(self, session_id, limit=200):
+        """Przypisania portow NAT444 dla jednego Acct-Session-Id."""
+        session_id = str(session_id or "").strip()
+        result = {"title": "nat444 session %s" % session_id, "count": 0,
+                  "session_id": session_id, "rows": [], "found": False,
+                  "kv": [], "tables": [], "notes": [], "show_count": True}
+        if not session_id:
+            result["error"] = "podaj Acct-Session-Id"
+            return result
+        try:
+            out = self.ctx.db.nat444_session(session_id, limit=int(limit or 200))
+        except Exception as exc:
+            result["error"] = "%s: %s" % (type(exc).__name__, exc)
+            return result
+
+        rows = out.get("rows") or []
+        result["rows"] = rows
+        result["count"] = len(rows)
+        result["found"] = bool(rows)
+        columns = ["public_ip", "ports", "framed_ip", "start", "stop", "stan",
+                   "minutes"]
+        table_rows = [[r.get("public_ip"), r.get("ports"), r.get("framed_ip"),
+                       r.get("start"), r.get("stop") or "-",
+                       "ACTIVE" if r.get("active") else "CLOSED",
+                       r.get("minutes")] for r in rows]
+        result["tables"].append(_table(
+            "NAT444: Acct-Session-Id %s" % session_id, columns, table_rows,
+            align={"minutes": "r"}))
+        framed = sorted({r.get("framed_ip") for r in rows if r.get("framed_ip")})
+        if framed:
+            result["notes"].append("FramedIPAddress: %s" % ", ".join(framed))
+        if not rows:
+            result["notes"].append("brak przypisan portow dla tej sesji")
+        return result
+
     def history(self, ident, days=None, limit=None, active_only=False):
         days = int(days or self.nat444_days)
         limit = int(limit or self.history_limit)
