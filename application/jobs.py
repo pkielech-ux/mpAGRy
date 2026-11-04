@@ -6,6 +6,7 @@ import os
 import secrets
 import threading
 import time
+import redis
 
 from .logger import Logger
 
@@ -113,17 +114,24 @@ class JobManager:
         while not self._stop.is_set():
             try:
                 item = self.r.blpop(self.queue, timeout=2)
-            except Exception as exc:
-                self.logger.log("exception", f"kolejka: {exc}", "JOBS")
+            except (
+                redis.exceptions.TimeoutError,
+                redis.exceptions.ConnectionError,
+                redis.exceptions.BusyLoadingError,
+                OSError,
+            ) as exc:
+                self.logger.display(
+                    "e3",
+                    "Redis chwilowo niedostępny podczas oczekiwania na job: %s"
+                    % exc,
+                    "JOBS",
+                )
                 time.sleep(2)
                 continue
-            if not item:
-                continue
-            job_id = item[1]
-            try:
-                self._run(job_id)
             except Exception as exc:
-                self.logger.log("exception", f"job {job_id}: {exc}", "JOBS")
+                self.logger.log("exception", "kolejka: %s" % exc, "JOBS")
+                time.sleep(2)
+                continue
 
     def stop(self):
         self._stop.set()

@@ -156,9 +156,7 @@ class RedisProxy:
                 self._log("e3", "%s: %s - ponawiam (%d/%d) za %.1fs"
                           % (label, exc, attempt, limit, wait))
                 time.sleep(wait)
-                # LOADING: serwer zyje, nie ma sensu zrywac polaczenia
-                if not loading:
-                    self._drop()
+
 
     # -------------------------------------------------------------- atrybuty
     def __getattr__(self, name: str):
