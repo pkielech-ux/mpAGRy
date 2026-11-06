@@ -61,11 +61,11 @@ class MPAGR:
         self.radius = RadiusControl(self.cfg, self.logger, self.db, state=self.state,
                                     nas_resolver=self._nas_for_router)
         self.executor = ActionExecutor(
-            self.cfg,
-            self.logger,
-            self.radius,
-            self.state,
-            self.action_log,
+            config=self.cfg,
+            logger=self.logger,
+            radius=self.radius,
+            state=self.state,
+            action_log=self.action_log,
             routers=self.routers,
             cache=self.cache,
         )

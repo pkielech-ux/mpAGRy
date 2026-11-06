@@ -66,17 +66,27 @@ class ActionExecutor:
     # ------------------------------------------------------------------ metody
     def _resolve_method(self, action, router, method):
         method = str(method or self.default_method or "auto").lower()
-        if method in ("auto", ""):
-            if router is not None and getattr(router, "kind", "") == "accel":
-                return "telnet"
-            if router is not None and getattr(router, "kind", "") == "huawei":
-                return "ssh"
+
+        # Accel: CoA i Disconnect realizujemy przez Telnet terminate.
+        if router is not None and getattr(router, "kind", "") == "accel":
+            return "telnet"
+
+        # Zmiana prędkości z watchera musi iść przez RADIUS CoA.
+        if action.kind == "coa":
             return "radius"
 
-        if router is not None and getattr(router, "kind", "") == "accel":
-            return "telnet"  # accel nigdy nie idzie przez CoA/Disconnect
-        return method
+        # Auto dla NE8000: Disconnect przez RADIUS.
+        if method in ("auto", ""):
+            return "radius"
 
+        if method in ("ssh", "router", "cut"):
+            return "ssh"
+        if method in ("radius", "coa", "disconnect"):
+            return "radius"
+        if method == "telnet":
+            return "telnet"
+
+        return "radius"
     # ------------------------------------------------------------------ pojedyncza
     def execute(self, action, force=False, method=None):
         started = time.time()
