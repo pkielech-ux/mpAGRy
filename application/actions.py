@@ -51,18 +51,31 @@ class ActionExecutor:
             return {}
 
     # ------------------------------------------------------------------ cooldown
+    def _cooldown_key(self, action):
+        return "cooldown:%s:%s" % (action.kind, action.ip)
+
     def _cooled(self, action):
+        """Tylko sprawdza cooldown — nie zapisuje go przed wykonaniem akcji."""
         if self.state is None or not self.cooldown:
             return False
-        key = "cooldown:%s:%s" % (action.kind, action.ip)
         try:
-            if self.state.get(key):
-                return True
-            self.state.set(key, int(time.time()), ttl=self.cooldown)
-        except Exception as exc:                 # Redis LOADING/down: akcja mimo to
-            self.logger.display("e3", "cooldown pominiety: %s" % exc, "ACTION")
-        return False
+            return bool(self.state.get(self._cooldown_key(action)))
+        except Exception as exc:
+            self.logger.display("e3", "cooldown check pominiety: %s" % exc, "ACTION")
+            return False
 
+    def _mark_cooldown(self, action):
+        """Cooldown ustawiamy dopiero po potwierdzonym sukcesie."""
+        if self.state is None or not self.cooldown:
+            return
+        try:
+            self.state.set(
+                self._cooldown_key(action),
+                int(time.time()),
+                ttl=self.cooldown,
+            )
+        except Exception as exc:
+            self.logger.display("e3", "cooldown zapis pominiety: %s" % exc, "ACTION")
     # ------------------------------------------------------------------ metody
     def _resolve_method(self, action, router, method):
         method = str(method or self.default_method or "auto").lower()
@@ -100,6 +113,30 @@ class ActionExecutor:
         actions = list(actions or [])
         if not actions:
             return []
+        # Ta sama akcja może trafić do executora więcej niż raz.
+        # Nie wysyłamy wtedy ponownie CoA/Disconnect/terminate.
+        unique = []
+        seen = set()
+        for action in actions:
+            key = (
+                action.kind,
+                action.router,
+                str(action.ip or ""),
+                str(action.username or "").lower(),
+                action.down,
+                action.up,
+            )
+            if key in seen:
+                self.logger.display(
+                    "2v",
+                    "pomijam duplikat %s %s@%s router=%s"
+                    % (action.kind, action.username, action.ip, action.router),
+                    "ACTION",
+                )
+                continue
+            seen.add(key)
+            unique.append(action)
+        actions = unique
         if len(actions) > self.max_per_loop:
             self.logger.display("e1", "obcinam akcje do %s" % self.max_per_loop, "ACTION")
             actions = actions[: self.max_per_loop]
@@ -147,7 +184,9 @@ class ActionExecutor:
                     self.logger.display("e1", "DRY-RUN %s %s@%s (%s)"
                                         % (action.kind, action.username, action.ip,
                                            resolved), "ACTION")
-                self._store(record)
+                # reported to informacyjny wpis w logu, nie historia wykonanych akcji.
+                if not monitor:
+                    self._store(record)
                 records.append(record)
             return records
 
@@ -170,7 +209,23 @@ class ActionExecutor:
             for record in bulk:
                 record["kind"] = "terminate"
                 record["duration_ms"] = 0
-                self._store(record)
+
+                if record.get("status") == "ok":
+                    # Dopasuj wynik do akcji, żeby zapisać cooldown tylko sukcesu.
+                    matched = next(
+                        (
+                            action for action in actions
+                            if action.ip == record.get("ip")
+                               and str(action.username or "").lower()
+                               == str(record.get("username") or record.get("login") or "").lower()
+                        ),
+                        None,
+                    )
+                    if matched is not None:
+                        self._mark_cooldown(matched)
+
+                if record.get("status") != "reported":
+                    self._store(record)
                 records.append(record)
             return records
 
@@ -205,6 +260,8 @@ class ActionExecutor:
             except Exception as exc:
                 record.update(status="error", error="%s: %s"
                               % (type(exc).__name__, exc))
+            if record.get("status") == "ok":
+                self._mark_cooldown(action)
             record["duration_ms"] = int((time.time() - started) * 1000)
             level = "p2" if record.get("status") == "ok" else "e2"
             self.logger.display(level, "%s %s@%s via %s: %s"

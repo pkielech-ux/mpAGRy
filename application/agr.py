@@ -90,8 +90,15 @@ class MPAGR:
 
     def _nas_for_router(self, router_name):
         router = self.routers.get(router_name)
-        return router.host if router else None
+        if router is None:
+            return None
 
+        # radius_nas to adres NAS do CoA/Disconnect;
+        # router.host pozostaje adresem do SSH.
+        return (
+            getattr(router, "radius_nas", None)
+            or getattr(router, "host", None)
+        )
     # ------------------------------------------------------------------ lock
     def acquire_lock(self, name="mpagr") -> bool:
         import fcntl

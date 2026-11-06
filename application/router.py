@@ -142,6 +142,11 @@ class Router:
             command_timeout=cfg.get("command_timeout", 300),
             logger=logger,
         )
+        router.radius_nas = (
+                cfg.get("radius_nas")
+                or cfg.get("nas_ip")
+                or cfg.get("nasipaddress")
+        )
         router.terminate_command = cfg.get("terminate_command")
         router.terminate_config = cfg.get("terminate") or (
             {"command": cfg["terminate_command"]} if cfg.get("terminate_command") else None)

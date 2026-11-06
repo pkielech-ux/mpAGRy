@@ -75,17 +75,31 @@ class RadiusControl:
         return info
 
     def resolve(self, username, router=None):
-        """(session_id, nas) - z radacct, cache lub fallback host routera."""
+        """Zwraca (Acct-Session-Id, NAS).
+
+        Jawny radius_nas z konfiguracji ma pierwszeństwo przed NAS z radacct.
+        """
         info = self.session(username) or {}
         session_id = info.get("session_id")
-        nas = info.get("nas")
-        if not nas and router and self.nas_fallback and self.nas_resolver:
+        nas_from_radacct = info.get("nas")
+
+        configured_nas = None
+        if router and self.nas_resolver:
             try:
-                nas = self.nas_resolver(router)
-                if nas:
-                    self.logger.display("e3", f"{username}: NAS z configu ({nas})", "RADIUS")
-            except Exception:
-                nas = None
+                configured_nas = self.nas_resolver(router)
+            except Exception as exc:
+                self.logger.display("e3", "NAS resolver %s: %s" % (router, exc), "RADIUS")
+
+        nas = configured_nas or nas_from_radacct
+
+        if configured_nas and configured_nas != nas_from_radacct:
+            self.logger.display(
+                "2v",
+                "%s: NAS RADIUS z konfiguracji (%s), radacct=%s"
+                % (username, configured_nas, nas_from_radacct or "-"),
+                "RADIUS",
+            )
+
         return session_id, nas
 
     @staticmethod
