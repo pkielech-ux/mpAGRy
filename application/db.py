@@ -778,23 +778,92 @@ class DB:
         return info
 
     # ------------------------------------------------------------------ wzbogacanie
+    @staticmethod
+    def _enrich_ip_key(value):
+        """10.16.64.115 i 10.16.64.115/32 -> ten sam klucz."""
+        import ipaddress
+
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return str(ipaddress.ip_interface(text).ip)
+        except ValueError:
+            return text.split("/", 1)[0].lower()
+
     def enrich(self, clients, desired, customer=False):
-        """Router (actual) + baza (desired) -> jeden, pełny obiekt w cache/API."""
+        """Router (actual) + baza (desired) -> pełny obiekt w cache/API.
+
+        Dopasowanie:
+          1. po znormalizowanym IPv4 (z /32 i bez /32),
+          2. awaryjnie po username, ale tylko gdy występuje raz w desired.
+        """
+        desired_by_ip = {}
+        for key, other in (desired or {}).items():
+            ip_key = self._enrich_ip_key(
+                getattr(other, "pppoe_ip", None) or key
+            )
+            if ip_key:
+                desired_by_ip[ip_key] = other
+
+        desired_by_login = {}
+        for other in desired_by_ip.values():
+            login = str(getattr(other, "username", "") or "").strip().lower()
+            if login:
+                desired_by_login.setdefault(login, []).append(other)
+
         customers = {}
-        for ip, client in clients.items():
-            other = desired.get(ip)
+        matched = 0
+        unmatched = []
+
+        for key, client in (clients or {}).items():
+            ip_key = self._enrich_ip_key(
+                getattr(client, "pppoe_ip", None) or key
+            )
+            other = desired_by_ip.get(ip_key)
+
             if other is None:
+                login = str(getattr(client, "username", "") or "").strip().lower()
+                candidates = desired_by_login.get(login, [])
+                if len(candidates) == 1:
+                    other = candidates[0]
+
+            if other is None:
+                if len(unmatched) < 8:
+                    unmatched.append(
+                        "%s (%s)" % (ip_key or key, getattr(client, "username", ""))
+                    )
                 continue
+
+            # Uzupełnia client.db w tym db["band"], client_id, description itd.
             client.merge_db(other)
+
             if customer:
                 cid = client.client_id
                 if cid is not None and cid not in customers:
                     customers[cid] = self.client_info(cid)
                 if customers.get(cid):
                     client.db["customer"] = customers[cid]
-            client.seen_at = time.time()
-        return clients
 
+            client.seen_at = time.time()
+            matched += 1
+
+        total = len(clients or {})
+        self.logger.display(
+            "2v",
+            "enrich: dopasowano %d/%d sesji; bez pary=%d"
+            % (matched, total, total - matched),
+            "DB",
+        )
+        if unmatched:
+            self.logger.display(
+                "2v",
+                "enrich bez pary (przykłady): %s" % ", ".join(unmatched),
+                "DB",
+            )
+        return clients
     # ------------------------------------------------------------------ RADIUS (do coa.py)
     def sql_radius_pppoe_sessions(self, username=None, ip=None):
         if username is not None:
