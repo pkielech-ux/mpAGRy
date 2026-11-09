@@ -91,19 +91,48 @@ def option(value):
 
 
 mysql_cfg = ((config.get("mysql") or {}).get("radius") or {})
+
+# Hasła w pliku konfiguracyjnym mogą być zamaskowane.
+# Wtedy wymagamy jawnych wartości ze środowiska.
+def masked(value):
+    if value is None:
+        return True
+    text = str(value).strip()
+    return (
+        not text
+        or text.startswith("***")
+        or text.endswith("***")
+        or text.lower() in {"masked", "redacted", "secret", "password"}
+    )
+
+
+db_user = os.environ.get("MPAGR_DB_USER") or mysql_cfg.get("user")
+db_password = (
+    os.environ.get("MPAGR_DB_PASSWORD")
+    if os.environ.get("MPAGR_DB_PASSWORD") is not None
+    else mysql_cfg.get("password")
+)
+
+if masked(db_password):
+    print(
+        "Hasło mysql.radius.password jest puste/zamaskowane. "
+        "Ustaw MPAGR_DB_PASSWORD albo uzupełnij data/config.json.",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
 database = expand(mysql_cfg.get("database") or "radius")
 
 lines = ["[client]"]
 lines.append("host=" + option(mysql_cfg.get("host", "127.0.0.1")))
 lines.append("port=" + option(mysql_cfg.get("port", 3306)))
-lines.append("user=" + option(mysql_cfg.get("user", "")))
-lines.append("password=" + option(mysql_cfg.get("password", "")))
+lines.append("user=" + option(db_user or ""))
+lines.append("password=" + option(db_password))
 lines.append("connect-timeout=10")
 
 with open(cnf_path, "w", encoding="utf-8") as handle:
     handle.write("\n".join(lines) + "\n")
 
-# Na stdout trafia wyłącznie nazwa bazy, nigdy hasło.
 print(database)
 PY
 )"
