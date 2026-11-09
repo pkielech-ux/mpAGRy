@@ -1,0 +1,10 @@
+# /etc/cron.d/mpagr-db-maintenance
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Europe/Warsaw
+MPAGR_CONFIG=/opt/mpagr/data/config.json
+
+# clean_invalid_nat444log() — co minutę
+* * * * * root /opt/mpagr/bin/mpagr-db-maintenance.sh minutely
+
+17 3 * * 0 root /opt/mpagr/bin/mpagr-db-maintenance.sh weekly
