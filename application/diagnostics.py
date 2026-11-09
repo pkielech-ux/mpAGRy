@@ -33,6 +33,84 @@ SESS_COLS = ["login", "ip", "ip6 /64", "ip6 PD", "user-group", "iface", "band", 
              "router", "client_id", "state"]
 LONG_FIELDS = {"output", "raw", "steps"}
 
+NAT444_RESULT_COLS = [
+    "login", "framed_ip", "public_ip", "ports", "active",
+    "start", "last_event", "stop", "events", "minutes", "session_id",
+]
+NAT444_RESULT_ALIGN = {"events": "r", "minutes": "r"}
+
+def _nat444_result_view(data, find=False):
+    data = data or {}
+    candidates = data.get("candidates") or data.get("rows") or []
+
+    rows = []
+    for item in candidates:
+        client = item.get("client") or {}
+        rows.append({
+            "login": client.get("username") or "-",
+            "framed_ip": item.get("framed_ip"),
+            "public_ip": item.get("public_ip"),
+            "ports": item.get("ports"),
+            "active": "ACTIVE" if item.get("active") else "CLOSED",
+            "start": item.get("start"),
+            "last_event": item.get("last_event"),
+            "stop": item.get("stop") or "-",
+            "events": item.get("events"),
+            "minutes": item.get("minutes"),
+            "session_id": item.get("session_id"),
+        })
+
+    items = [
+        ("public IP", data.get("public_ip")),
+        ("port", data.get("port")),
+        ("czas zapytania", data.get("when")),
+        ("kandydaci / unikalne sesje", data.get("count", len(candidates))),
+        ("surowe rekordy NAT", data.get("records", 0)),
+        ("źródło", data.get("source")),
+    ]
+
+    if find:
+        selected = data.get("candidate") or {}
+        client = data.get("client") or {}
+        items.extend([
+            ("wybrany Acct-Session-Id", data.get("session_id")),
+            ("login", client.get("username") or "-"),
+            ("NAS", client.get("nas") or "-"),
+        ])
+        if selected:
+            items.append(("rekordów dla wybranego", selected.get("events")))
+
+    result = {
+        "title": "nat444 %s" % ("find" if find else "lookup"),
+        "count": data.get("count", len(candidates)),
+        "records": data.get("records", 0),
+        "show_count": True,
+        "kv": [_kv("Wyszukiwanie NAT444", items)],
+        "tables": [
+            _table(
+                "Potencjalni klienci (%s)" % len(rows),
+                NAT444_RESULT_COLS,
+                rows,
+                align=NAT444_RESULT_ALIGN,
+                note=(
+                    "events = liczba surowych rekordów NAT po CoA/update; "
+                    "last_event = ostatnia zmiana; start = pierwsze przydzielenie"
+                ),
+            ),
+        ],
+        "candidates": candidates,
+        "rows": candidates,
+        "found": data.get("found", bool(candidates)),
+    }
+
+    if find:
+        result["client"] = data.get("client")
+        result["candidate"] = data.get("candidate")
+        result["session_id"] = data.get("session_id")
+
+    if data.get("error"):
+        result["error"] = data["error"]
+    return result
 
 def _table(title, columns, rows, align=None, footer=None, note=None):
     out = []
@@ -764,6 +842,25 @@ class Diagnostics:
         if error and not rows:
             result["error"] = "radacct: %s" % error
         return result
+    def nat444_find(self, public_ip, port, when=None, limit=500):
+        data = self._call(
+            "nat444_find",
+            public_ip,
+            port,
+            when=when,
+            limit=limit,
+        )
+        return _nat444_result_view(data, find=True)
+
+    def nat444_lookup(self, public_ip, port, when=None, limit=500):
+        data = self._call(
+            "nat444_lookup",
+            public_ip,
+            port,
+            when=when,
+            limit=limit,
+        )
+        return _nat444_result_view(data, find=False)
 
     # ------------------------------------------------------------ timeline
     @staticmethod

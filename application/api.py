@@ -418,31 +418,39 @@ def create_app(app_ctx) -> FastAPI:
         return diag.nat444(ip, days=days, limit=limit, active_only=active_only)
 
     @api.get("/nat444/find", dependencies=[read])
-    def nat444_find(public_ip: str, port: int, when: Optional[str] = None,
-                    raw: bool = False):
-        """Kto mial public_ip:port w danym momencie (funkcja MySQL nat444_find)."""
-        payload = diag.nat444_port(public_ip, port, when, mode="find")
-        if raw:
-            return _slim_nat444(payload)
-        return payload
+    def nat444_find_api(
+        public_ip: str,
+        port: int,
+        when: Optional[str] = None,
+        limit: int = Query(500, ge=1, le=2000),
+    ):
+        try:
+            return diag.nat444_find(
+                public_ip, port, when=when, limit=limit
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
 
     @api.get("/nat444/lookup", dependencies=[read])
-    def nat444_lookup(public_ip: str, port: int, when: Optional[str] = None,
-                      limit: int = Query(50, le=2000), raw: bool = False):
-        """Wszystkie przypisania portu w danym momencie (procedura nat444_lookup)."""
-        payload = diag.nat444_port(public_ip, port, when, mode="lookup", limit=limit)
-        if raw:
-            return _slim_nat444(payload)
-        return payload
+    def nat444_lookup_api(
+        public_ip: str,
+        port: int,
+        when: Optional[str] = None,
+        limit: int = Query(500, ge=1, le=2000),
+    ):
+        try:
+            return diag.nat444_lookup(
+                public_ip, port, when=when, limit=limit
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
 
     @api.get("/nat444/session/{session_id}", dependencies=[read])
-    def nat444_session(session_id: str, limit: int = Query(200, le=2000),
-                       raw: bool = False):
-        """Przypisania portow NAT444 dla Acct-Session-Id."""
-        payload = diag.nat444_session(session_id, limit=limit)
-        if raw:
-            return _slim_nat444(payload)
-        return payload
+    def nat444_session_api(session_id: str, limit: int = Query(500, ge=1, le=2000)):
+        return app_ctx.db.nat444_session(session_id, limit=limit)
+
 
     # -------------------------------------------------------------- logi
     @api.get("/log", dependencies=[read])
