@@ -467,35 +467,114 @@ function routerOptions(){
 const views={
   stats: async el=>{ const d=await api('/diag/stats'); render(d,el); await drawCharts(el,d); },
 
-  sessions: async el=>{
-    el.innerHTML=`<form id="fsess"><select id="f"><option>login</option><option>ip</option>
-      <option>client</option><option>ip6</option><option>pd</option><option>if</option>
-      <option>mac</option><option>band</option><option>state</option></select>
-      <input id="m" placeholder="fraza (puste = wszystkie)" size="26">${routerOptions()}
-      <label class="dim"><input type="checkbox" id="auto"> auto 10 s</label>
-      <button class="go">szukaj</button></form>
-      <div class="acts"><button class="danger" id="bulk" disabled>rozłącz zaznaczone</button>
-      <span class="dim" id="selinfo">zaznaczono: 0</span></div><div id="out"></div>`;
-    const sessionsForm=$('#fsess');
-    if(sessionsForm) sessionsForm.onsubmit=runShow;
+   sessions: async el=>{
+    el.innerHTML=`
+      <form id="fsess">
+        <select id="f">
+          <option>login</option><option>ip</option>
+          <option>client</option><option>ip6</option>
+          <option>pd</option><option>if</option>
+          <option>mac</option><option>band</option><option>state</option>
+        </select>
 
-    // Masowe rozłączanie całego routera jest wyłączone.
-    const bulkButton=$('#bulk');
-    if(bulkButton) bulkButton.onclick=function(){
-      bulkTerminate(selectedLogins(),this);
+        <input id="m" placeholder="fraza (puste = wszystkie)" size="24">
+        ${routerOptions()}
+
+        <label class="dim">pokaż
+          <select id="n">
+            <option value="10">10</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+            <option value="500" selected>500</option>
+            <option value="1000">1000</option>
+          </select>
+        </label>
+
+        <label class="dim">sortuj
+          <select id="sort">
+            <option value="uptime" selected>uptime</option>
+            <option value="login">login</option>
+            <option value="ip">IP</option>
+            <option value="router">router</option>
+            <option value="band">band</option>
+            <option value="client_id">client_id</option>
+          </select>
+        </label>
+
+        <label class="dim">kierunek
+          <select id="direction">
+            <option value="desc" selected>malejąco</option>
+            <option value="asc">rosnąco</option>
+          </select>
+        </label>
+
+        <label class="dim">
+          <input type="checkbox" id="auto"> auto 10 s
+        </label>
+        <button class="go">szukaj</button>
+      </form>
+
+      <div class="acts">
+        <button type="button" class="ghost" id="shortest">najkrótszy uptime</button>
+        <button type="button" class="ghost" id="longest">najdłuższy uptime</button>
+        <button type="button" class="ghost" id="select-visible">zaznacz widoczne</button>
+        <button type="button" class="ghost" id="select-none">odznacz</button>
+        <button type="button" class="danger" id="bulk" disabled>
+          rozłącz zaznaczone
+        </button>
+        <span class="dim" id="selinfo">zaznaczono: 0</span>
+      </div>
+      <div id="out"></div>`;
+
+    const bind=(selector,event,handler)=>{
+      const node=$(selector);
+      if(node) node[event]=handler;
     };
 
-    const autoRefresh=$('#auto');
-    if(autoRefresh) autoRefresh.onchange=function(){
+    bind('#fsess','onsubmit',runShow);
+    bind('#n','onchange',()=>runShow(null));
+    bind('#sort','onchange',()=>runShow(null));
+    bind('#direction','onchange',()=>runShow(null));
+
+    bind('#shortest','onclick',()=>{
+      $('#sort').value='uptime';
+      $('#direction').value='asc';
+      runShow(null);
+    });
+
+    bind('#longest','onclick',()=>{
+      $('#sort').value='uptime';
+      $('#direction').value='desc';
+      runShow(null);
+    });
+
+    bind('#select-visible','onclick',()=>{
+      document.querySelectorAll('.chk').forEach(c=>{c.checked=true;});
+      selUpdate();
+    });
+
+    bind('#select-none','onclick',()=>{
+      document.querySelectorAll('.chk').forEach(c=>{c.checked=false;});
+      selUpdate();
+    });
+
+    bind('#bulk','onclick',function(){
+      bulkTerminate(selectedLogins(),this);
+    });
+
+    bind('#auto','onchange',function(){
       if(window._sessTimer){
         clearInterval(window._sessTimer);
         window._sessTimer=null;
       }
-      if(this.checked) window._sessTimer=setInterval(()=>runShow(null),10000);
-    };
+      if(this.checked){
+        window._sessTimer=setInterval(()=>runShow(null),10000);
+      }
+    });
+
     return runShow(null);
   },
-
+  
   client: async el=>{
     el.innerHTML=`<form id="fcli"><input id="id" placeholder="IP lub login" size="34" required>
       <label class="dim">dni <input id="d" type="number" value="7" min="1" max="120" style="width:74px"></label>
@@ -586,48 +665,118 @@ const views={
 
 
 };
-
 async function runShow(ev){
   if(ev&&ev.preventDefault) ev.preventDefault();
-  const out=$('#out'); if(!out) return false;
-  const q=new URLSearchParams({field:$('#f').value,match:$('#m').value,limit:'500'});
-  const rw=$('#rw'); if(rw&&rw.value.trim()) q.set('router',rw.value.trim());
-  if(!out.innerHTML || !out.querySelector('table'))
+
+  const out=$('#out');
+  if(!out) return false;
+
+  const params={
+    field:$('#f')?$('#f').value:'login',
+    match:$('#m')?$('#m').value:'',
+    limit:$('#n')?$('#n').value:'500',
+    sort:$('#sort')?$('#sort').value:'uptime',
+    direction:$('#direction')?$('#direction').value:'desc'
+  };
+
+  const q=new URLSearchParams(params);
+  const rw=$('#rw');
+  if(rw&&rw.value.trim()) q.set('router',rw.value.trim());
+
+  if(!out.innerHTML||!out.querySelector('table')){
     out.innerHTML='<p class="dim">ładowanie…</p>';
+  }
+
   try{
     const d=await api('/diag/sessions?'+q.toString());
     const checked=new Set(selectedLogins());
-    out.innerHTML=`<h3>sessions — ${d.count}</h3>`;
-    (d.notes||[]).forEach(n=>out.insertAdjacentHTML('beforeend',`<p class="dim">${esc(n)}</p>`));
-    if(!(d.rows||[]).length){ out.insertAdjacentHTML('beforeend','<p class="dim">(brak danych)</p>'); selUpdate(); return false; }
-    let html='<table><thead><tr><th class="c"><input type="checkbox" id="chkall"></th>'+
-      SESS_COLS.map(c=>`<th>${esc(c[1])}</th>`).join('')+'<th class="c">akcje</th></tr></thead><tbody>';
-    d.rows.forEach(r=>{
-      const sel=checked.has(r.username)?' checked':'';
-      html+=`<tr><td class="c"><input type="checkbox" class="chk" data-login="${esc(r.username)}"${sel}></td>`+
+    const rows=d.rows||[];
+    const returned=d.returned===undefined?rows.length:d.returned;
+
+    out.innerHTML=
+      `<h3>sessions — ${returned} z ${d.count}</h3>`+
+      `<p class="dim">sort: ${esc(d.sort)} ${esc(d.direction)} · `+
+      `limit: ${esc(d.limit)}</p>`;
+
+    (d.notes||[]).forEach(n=>{
+      out.insertAdjacentHTML(
+        'beforeend',`<p class="dim">${esc(n)}</p>`
+      );
+    });
+
+    if(!rows.length){
+      out.insertAdjacentHTML(
+        'beforeend','<p class="dim">(brak danych)</p>'
+      );
+      selUpdate();
+      return false;
+    }
+
+    let html=
+      '<table><thead><tr>'+
+      '<th class="c"><input type="checkbox" id="chkall"></th>'+
+      SESS_COLS.map(c=>`<th>${esc(c[1])}</th>`).join('')+
+      '<th class="c">akcje</th></tr></thead><tbody>';
+
+    rows.forEach(r=>{
+      const selected=checked.has(r.username)?' checked':'';
+
+      html+=
+        `<tr><td class="c">`+
+        `<input type="checkbox" class="chk" `+
+        `data-login="${esc(r.username)}"${selected}></td>`+
         SESS_COLS.map(c=>`<td>${esc(r[c[0]])}</td>`).join('')+
         `<td class="c">${methodButtons(r)}`+
-        `<button class="icon" data-act="client" data-ident="${esc(r.username)}" title="diagnostyka">${ICON.diag}</button>`+
-        `<button class="icon" data-act="timeline" data-ident="${esc(r.username)}" title="timeline">${ICON.time}</button></td></tr>`;
+        `<button class="icon" data-act="client" `+
+        `data-ident="${esc(r.username)}" title="diagnostyka">`+
+        `${ICON.diag}</button>`+
+        `<button class="icon" data-act="timeline" `+
+        `data-ident="${esc(r.username)}" title="timeline">`+
+        `${ICON.time}</button></td></tr>`;
     });
+
     out.insertAdjacentHTML('beforeend',html+'</tbody></table>');
+
     const all=$('#chkall');
-    if(all) all.onchange=()=>{document.querySelectorAll('.chk').forEach(c=>{c.checked=all.checked;});selUpdate();};
-    document.querySelectorAll('.chk').forEach(c=>{c.onchange=selUpdate;});
+    if(all){
+      all.onchange=()=>{
+        document.querySelectorAll('.chk').forEach(c=>{
+          c.checked=all.checked;
+        });
+        selUpdate();
+      };
+    }
+
+    document.querySelectorAll('.chk').forEach(c=>{
+      c.onchange=selUpdate;
+    });
+
     selUpdate();
-  }catch(e){ out.innerHTML=`<pre class="err">${esc(e.message)}</pre>`; }
+  }catch(e){
+    out.innerHTML=`<pre class="err">${esc(e.message)}</pre>`;
+  }
+
   return false;
 }
+
 function selectedLogins(){
-  const out=[];
-  document.querySelectorAll('.chk').forEach(c=>{ if(c.checked) out.push(c.dataset.login); });
-  return out;
+  const logins=new Set();
+  document.querySelectorAll('.chk:checked').forEach(c=>{
+    if(c.dataset.login) logins.add(c.dataset.login);
+  });
+  return Array.from(logins);
 }
+
 function selUpdate(){
-  const n=selectedLogins().length;
-  const info=$('#selinfo'), btn=$('#bulk');
-  if(info) info.textContent='zaznaczono: '+n;
-  if(btn) btn.disabled=n===0;
+  const visible=Array.from(document.querySelectorAll('.chk'));
+  const selected=selectedLogins().length;
+  const info=$('#selinfo');
+  const button=$('#bulk');
+  const all=$('#chkall');
+
+  if(info) info.textContent=`zaznaczono: ${selected} / ${visible.length}`;
+  if(button) button.disabled=selected===0;
+  if(all) all.checked=visible.length>0&&selected===visible.length;
 }
 
 function clientActions(session, ident){

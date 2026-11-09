@@ -284,12 +284,30 @@ def create_app(app_ctx) -> FastAPI:
         return diag.stats()
 
     @api.get("/diag/sessions", dependencies=[read])
-    def diag_sessions(field: str = "login", match: str = "", router: Optional[str] = None,
-                      limit: int = Query(500, le=5000)):
+    def diag_sessions(
+        field: str = "login",
+        match: str = "",
+        router: Optional[str] = None,
+        limit: int = Query(500, ge=1, le=5000),
+        sort: str = "uptime",
+        direction: str = "desc",
+    ):
         if 0 < len(match.strip()) < 2:
-            raise HTTPException(status_code=422,
-                                detail="fraza za krotka (min. 2 znaki albo puste = wszystkie)")
-        return diag.show(field, match, router, limit=limit)
+            raise HTTPException(
+                status_code=422,
+                detail="fraza za krotka (min. 2 znaki albo puste = wszystkie)",
+            )
+        try:
+            return diag.show(
+                field,
+                match,
+                router,
+                limit=limit,
+                sort=sort,
+                direction=direction,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @api.get("/diag/client/{ident}", dependencies=[read])
     def diag_client(ident: str, days: Optional[int] = None, include_raw: bool = False,

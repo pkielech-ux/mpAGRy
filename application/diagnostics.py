@@ -370,27 +370,141 @@ class Diagnostics:
                        note="szczegoly: 'action <id>' / GET /diag/action/<id>"),
             ],
         }
-
     # ------------------------------------------------------------ pppoe show
-    def show(self, field="login", match="", router=None, limit=200):
-        router_name = self.router_name(router)
-        sessions = self._match(field, match, router_name or router)[: int(limit)]
-        rows = [[s.get("username"), s.get("pppoe_ip"), s.get("pppoe_ip6") or "-",
-                 s.get("pppoe_ip6_dp") or "-", s.get("user_group") or "-",
-                 s.get("iface") or "-", s.get("band") or "-",
-                 human_duration(s.get("uptime")), s.get("router") or "-",
-                 s.get("client_id") or "-", s.get("state") or "-"] for s in sessions]
-        result = {"title": "pppoe show", "count": len(sessions), "kv": [], "show_count": True,
-                  "rows": sessions,
-                  "tables": [_table("pppoe show %s '%s'%s" % (field, match,
-                                                             " router=%s" % router_name
-                                                             if router_name else ""),
-                                    SESS_COLS, rows, align={"band": "c", "uptime": "r"})]}
-        if router and not router_name:
-            result["notes"] = ["nieznany router '%s' - szukam we wszystkich (%s)"
-                               % (router, ", ".join(r["name"] for r in self.routers()) or "brak")]
-        return result
+    @staticmethod
+    def _sort_sessions(sessions, sort="uptime", direction="desc"):
+        """Sortowanie przed limitem. Braki uptime zawsze na końcu listy."""
+        sort = str(sort or "uptime").lower()
+        direction = str(direction or "desc").lower()
 
+        if direction not in ("asc", "desc"):
+            raise ValueError("direction musi być 'asc' albo 'desc'")
+
+        fields = {
+            "uptime": "uptime",
+            "login": "username",
+            "username": "username",
+            "ip": "pppoe_ip",
+            "router": "router",
+            "band": "band",
+            "client": "client_id",
+            "client_id": "client_id",
+        }
+        if sort not in fields:
+            raise ValueError(
+                "sort musi być jednym z: %s" % ", ".join(sorted(fields))
+            )
+
+        attr = fields[sort]
+        descending = direction == "desc"
+
+        def base_key(session):
+            return (
+                str(session.get("username") or "").lower(),
+                str(session.get("pppoe_ip") or ""),
+            )
+
+        items = list(sessions or [])
+        items.sort(key=base_key)
+
+        if attr == "uptime":
+            present, missing = [], []
+            for session in items:
+                try:
+                    value = session.get(attr)
+                    value = int(value) if value not in (None, "") else None
+                except (TypeError, ValueError):
+                    value = None
+
+                if value is None:
+                    missing.append(session)
+                else:
+                    session["_sort_uptime"] = value
+                    present.append(session)
+
+            present.sort(
+                key=lambda s: (
+                    s["_sort_uptime"],
+                    str(s.get("username") or "").lower(),
+                    str(s.get("pppoe_ip") or ""),
+                ),
+                reverse=descending,
+            )
+            for session in present:
+                session.pop("_sort_uptime", None)
+            return present + missing
+
+        def value_key(session):
+            value = session.get(attr)
+            if value in (None, ""):
+                return (1, "")
+            return (0, str(value).lower())
+
+        items.sort(key=value_key, reverse=descending)
+        return items
+
+    def show(self, field="login", match="", router=None, limit=200,
+             sort="uptime", direction="desc"):
+        router_name = self.router_name(router)
+
+        matched = self._match(field, match, router_name or router)
+        sessions = self._sort_sessions(
+            matched, sort=sort, direction=direction
+        )[: max(1, int(limit))]
+
+        rows = [[
+            s.get("username"),
+            s.get("pppoe_ip"),
+            s.get("pppoe_ip6") or "-",
+            s.get("pppoe_ip6_dp") or "-",
+            s.get("user_group") or "-",
+            s.get("iface") or "-",
+            s.get("band") or "-",
+            human_duration(s.get("uptime")),
+            s.get("router") or "-",
+            s.get("client_id") or "-",
+            s.get("state") or "-",
+        ] for s in sessions]
+
+        result = {
+            "title": "pppoe show",
+            # count = wszystkie pasujące, returned = faktycznie zwrócone po limicie
+            "count": len(matched),
+            "returned": len(sessions),
+            "limit": int(limit),
+            "sort": sort,
+            "direction": direction,
+            "kv": [],
+            "show_count": True,
+            "rows": sessions,
+            "tables": [
+                _table(
+                    "pppoe show %s '%s'%s | %s %s | %d/%d"
+                    % (
+                        field,
+                        match,
+                        " router=%s" % router_name if router_name else "",
+                        sort,
+                        direction,
+                        len(sessions),
+                        len(matched),
+                    ),
+                    SESS_COLS,
+                    rows,
+                    align={"band": "c", "uptime": "r"},
+                )
+            ],
+        }
+
+        if router and not router_name:
+            result["notes"] = [
+                "nieznany router '%s' - szukam we wszystkich (%s)"
+                % (
+                    router,
+                    ", ".join(r["name"] for r in self.routers()) or "brak",
+                )
+            ]
+        return result
     # ------------------------------------------------------------ client show
     def client(self, ident, days=None, include_raw=False, history=None):
         days = int(days or self.nat444_days)
