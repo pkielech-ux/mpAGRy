@@ -31,12 +31,17 @@ ATTRIBUTE       Framed-IPv6-Prefix              97      ipv6prefix
 ATTRIBUTE       Delegated-IPv6-Prefix           123     ipv6prefix
 ATTRIBUTE       Error-Cause                     101     integer
 
-VENDOR          Huawei                          2011    format=1,1
+VENDOR          Huawei                          2011
 
-ATTRIBUTE       Huawei-Input-Average-Rate       1       integer Huawei
-ATTRIBUTE       Huawei-Output-Average-Rate      2       integer Huawei
-ATTRIBUTE       Huawei-AVpair                   3       string  Huawei
-ATTRIBUTE       Huawei-Input-Burst-Size         4       integer Huawei
-ATTRIBUTE       Huawei-Output-Burst-Size        5       integer Huawei
-ATTRIBUTE       Huawei-Input-Peak-Rate          6       integer Huawei
-ATTRIBUTE       Huawei-Output-Peak-Rate         7       integer Huawei
+BEGIN-VENDOR    Huawei
+
+ATTRIBUTE       Huawei-AVpair                           188     string
+ATTRIBUTE       Huawei-Input-Burst-Size                 1       integer
+ATTRIBUTE       Huawei-Input-Average-Rate               2       integer
+ATTRIBUTE       Huawei-Input-Peak-Rate                  3       integer
+ATTRIBUTE       Huawei-Output-Burst-Size                4       integer
+ATTRIBUTE       Huawei-Output-Average-Rate              5       integer
+ATTRIBUTE       Huawei-Output-Peak-Rate                 6       integer
+
+END-VENDOR      Huawei
+

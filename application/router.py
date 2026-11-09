@@ -1,12 +1,4 @@
-"""SSH do Huawei NE8000 + RouterPool (wiele AGR równolegle).
-
-Wzięte z przekazanego ne8000.py; poprawki:
- * konfiguracja z data/config.json (bez czytania pliku w konstruktorze),
- * nazwa routera przekazywana do klientów (client.router),
- * reconnect + lock na połączenie (poll thread i API mogą pytać równolegle),
- * collect() zwraca też listę routerów, które NIE odpowiedziały (zabezpieczenie
-   przed mass-disconnect przy awarii jednego AGR).
-"""
+"""SSH do Huawei NE8000 + RouterPool (wiele AGR równolegle)."""
 from __future__ import annotations
 
 import ipaddress
@@ -16,8 +8,8 @@ import time
 
 import paramiko
 
-from .client import ClientPPPoE
 from .accel import AccelRouter
+from .client import ClientPPPoE, extract_session_id
 from .logger import Logger
 
 PROMPT_RE = re.compile(r"[\r\n][<\[][^\r\n<>\[\]]+[>\]]\s*$")
@@ -47,7 +39,7 @@ def split_kv(line):
 def _clean(value):
     if value is None:
         return None
-    value = SUFFIX_RE.sub("", value).strip()
+    value = SUFFIX_RE.sub("", str(value)).strip()
     return None if value in ("", "-") else value
 
 
@@ -111,21 +103,15 @@ class Router:
         self._client = None
         self._chan = None
         self._lock = threading.RLock()
-        self.kind = "huawei"          # huawei | accel (ustawia pula)
-        self.group = "default"        # knu | opo | default
-        self.mode = "enforce"         # enforce | monitor
+        self.kind = "huawei"
+        self.group = "default"
+        self.mode = "enforce"
         self.poll_interval = 0
         self.last_poll = 0.0
         self.last_error = None
         self.last_ok = None
-        self.logger = logger or Logger()
-        self._client = None
-        self._chan = None
-        self._lock = threading.RLock()
-        self.last_error = None
-        self.last_ok = None
-        self.terminate_command = None          # np. "cut access-user username {username}"
-        self.raw_exclude = set()               # parametry pomijane w client.raw
+        self.radius_nas = None
+        self.terminate_command = None
         self.terminate_config = None
         self.raw_exclude = set()
 
@@ -142,11 +128,15 @@ class Router:
             command_timeout=cfg.get("command_timeout", 300),
             logger=logger,
         )
-        router.radius_nas = (
-                cfg.get("radius_nas")
-                or cfg.get("nas_ip")
-                or cfg.get("nasipaddress")
+        raw_nas = (
+            cfg.get("radius_nas")
+            or cfg.get("nas_ip")
+            or cfg.get("nas")
+            or cfg.get("coa_nas")
+            or cfg.get("radius_host")
+            or cfg.get("nasipaddress")
         )
+        router.radius_nas = str(raw_nas).strip() if raw_nas not in (None, "") else None
         router.terminate_command = cfg.get("terminate_command")
         router.terminate_config = cfg.get("terminate") or (
             {"command": cfg["terminate_command"]} if cfg.get("terminate_command") else None)
@@ -276,9 +266,8 @@ class Router:
             cmd = f"display access-user user-type pppoe username {username} verbose nop"
         return self.parse_access_users(self.send_command(cmd))
 
-    # v28: RX=download (Down), TX=upload (Up) - perspektywa klienta
     def to_pppoe_clients(self, users, client_cls=ClientPPPoE, ip6_network=None) -> dict:
-        """AccessUsers -> {pppoe_ip: client_cls}; każdy klient dostaje PEŁNE raw params."""
+        """AccessUsers -> {pppoe_ip: client_cls}; każdy klient dostaje session_id i raw."""
         ip6_network = ip6_network or _default_ip6_network
 
         sessions = []
@@ -295,8 +284,12 @@ class Router:
             tmp = client_cls()
             tmp.iface = (params.get("User access interface") or "").lower()
             tmp.username = (params.get("User name") or "").lower()
+            tmp.session_id = extract_session_id(params)
             tmp.pppoe_ip = ip
             tmp.router = self.name
+            tmp.router_kind = self.kind
+            tmp.router_group = self.group
+            tmp.router_mode = self.mode
             tmp.src = self.name
 
             ip6 = _clean(params.get("User IPv6 NDRA Prefix"))
@@ -325,7 +318,6 @@ class Router:
                           _counter(params, "IPV6 Up packets number(high,low)")
             tmp.uptime = _hms_to_seconds(params.get("Online time (h:min:sec)"))
 
-            # ---- PEŁNE DANE: wszystko, co zwrócił router ----
             raw = {k: v for k, v in params.items() if k not in self.raw_exclude}
             raw["_router"] = self.name
             raw["_iface"] = tmp.iface
@@ -333,7 +325,7 @@ class Router:
             tmp.raw = raw
             tmp.collected_at = time.time()
 
-            tmp.apply_huawei_params(params)   # v7
+            tmp.apply_huawei_params(params)
             clients[tmp.pppoe_ip] = tmp
         return clients
 
@@ -341,9 +333,9 @@ class Router:
         users = self.display_access_users()
         clients = self.to_pppoe_clients(users, client_cls, ip6_network)
         self.last_ok = time.time()
+        self.last_poll = time.time()
         self.last_error = None
         return clients
-
 
     TERMINATE_DEFAULT = {
         "enter": ["system-view", "aaa"],
@@ -352,7 +344,7 @@ class Router:
     }
 
     def cut_access_user(self, username, terminate=None):
-        """Huawei: <HUA> → system-view → aaa → cut access-user username X all → return."""
+        """Huawei: <HUA> -> system-view -> aaa -> cut access-user username X all -> return."""
         if not SAFE_USERNAME_RE.match(str(username)):
             raise ValueError(f"Niedozwolone znaki w nazwie użytkownika: {username!r}")
         cfg = terminate or self.terminate_config or self.TERMINATE_DEFAULT
@@ -397,18 +389,17 @@ class Router:
         return (now - (self.last_poll or 0.0)) >= self.poll_interval
 
     def status(self):
-        """Status ujednolicony z AccelRouter (kind/group/mode + stan)."""
         try:
             alive = bool(self.alive())
         except Exception:
             alive = False
         return {"name": self.name, "host": self.host, "port": self.port,
+                "radius_nas": self.radius_nas,
                 "kind": self.kind, "group": self.group, "mode": self.mode,
                 "enforce": self.mode != "monitor", "alive": alive,
                 "last_ok": self.last_ok, "last_error": self.last_error}
 
     def terminate_batch(self, sessions, reason=""):
-        """Rozlaczenie po SSH (cut access-user); tryb monitor nic nie wysyla."""
         results = []
         if self.mode == "monitor":
             for session in (sessions or []):
@@ -451,11 +442,7 @@ class Router:
 
 
 class RouterPool:
-    """Pula routerow: huawei (SSH) + soft accel-ppp (telnet), grupy i tryby.
-
-    Routery z poll_interval > 0 (np. accel w trybie monitor) nie sa odpytywane
-    w kazdym cyklu - ich ostatnie sesje zostaja w cache (bez falszywych "missing").
-    """
+    """Pula routerow: huawei (SSH) + soft accel-ppp (telnet), grupy i tryby."""
 
     def __init__(self, config: dict, logger=None):
         self.logger = logger or Logger()
@@ -516,10 +503,12 @@ class RouterPool:
         if not self.routers:
             self.logger.display("e1", "brak routerow w konfiguracji", "ROUTER")
 
-    # -------------------------------------------------------------- dostep
     def get(self, name):
+        if not name:
+            return None
+        target = str(name).strip().lower()
         for router in self.routers:
-            if router.name == name:
+            if router.name.lower() == target:
                 return router
         return None
 
@@ -534,10 +523,8 @@ class RouterPool:
     def names(self):
         return [r.name for r in self.routers]
 
-    # -------------------------------------------------------------- odczyt
     def collect(self, client_cls=ClientPPPoE, ip6_network=None, only=None,
                 force=False):
-        """Sesje ze wszystkich routerow; niektore moga byc pomijane (due())."""
         clients, failed, skipped = {}, [], []
         now = time.time()
         for router in self.routers:
@@ -559,6 +546,12 @@ class RouterPool:
                 continue
             try:
                 part = router.read_clients(client_cls, ip6_network)
+                for client in part.values():
+                    client.router = router.name
+                    client.router_kind = getattr(router, "kind", "huawei")
+                    client.router_group = getattr(router, "group", "default")
+                    client.router_mode = getattr(router, "mode", "enforce")
+                    client.src = getattr(router, "kind", "huawei")
                 self._last[router.name] = part
                 clients.update(part)
                 self.logger.display("2v", "%s sesji PPPoE [%s/%s]"
@@ -581,10 +574,8 @@ class RouterPool:
         return clients, failed
 
     def poll_all(self, client_cls=ClientPPPoE, ip6_network=None):
-        """Wymuszone odpytywanie wszystkich (przycisk 'odswiez cache')."""
         return self.collect(client_cls, ip6_network, force=True)
 
-    # -------------------------------------------------------------- status
     def status(self):
         result = []
         for router in self.routers:
@@ -599,6 +590,7 @@ class RouterPool:
                 "name": info.get("name", router.name),
                 "host": info.get("host", getattr(router, "host", "")),
                 "port": info.get("port", getattr(router, "port", "")),
+                "radius_nas": info.get("radius_nas", getattr(router, "radius_nas", None)),
                 "kind": info.get("kind", getattr(router, "kind", "huawei")),
                 "group": info.get("group", getattr(router, "group", "default")),
                 "mode": info.get("mode", getattr(router, "mode", "enforce")),

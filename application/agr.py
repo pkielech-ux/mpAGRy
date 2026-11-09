@@ -89,16 +89,13 @@ class MPAGR:
         self._api_server = None
 
     def _nas_for_router(self, router_name):
+        """Adres docelowy CoA/DM z config.json (nie używa adresu SSH router.host)."""
         router = self.routers.get(router_name)
-        if router is None:
-            return None
-
-        # radius_nas to adres NAS do CoA/Disconnect;
-        # router.host pozostaje adresem do SSH.
-        return (
-            getattr(router, "radius_nas", None)
-            or getattr(router, "host", None)
-        )
+        if router is not None:
+            nas = getattr(router, "radius_nas", None)
+            if nas not in (None, ""):
+                return str(nas).strip()
+        return None
     # ------------------------------------------------------------------ lock
     def acquire_lock(self, name="mpagr") -> bool:
         import fcntl
@@ -139,6 +136,15 @@ class MPAGR:
             return found[0] if found else None
         return None
 
+    def _nas_for_router(self, router_name):
+        """Adres docelowy CoA/DM z config.json (nie używa adresu SSH router.host)."""
+        router = self.routers.get(router_name)
+        if router is not None:
+            nas = getattr(router, "radius_nas", None)
+            if nas not in (None, ""):
+                return str(nas).strip()
+        return None
+
     def _job_coa(self, payload):
         client = self.resolve_client(payload)
         if client is None:
@@ -152,17 +158,32 @@ class MPAGR:
                 raise ValueError("brak prędkości w payloadzie i w cache")
             down = band_down if down is None else down
             up = band_up if up is None else up
-        action = Action("coa", client.get("username"), client.get("pppoe_ip"),
-                        client.get("router"), "api", down=int(down), up=int(up))
+        action = Action(
+            "coa",
+            client.get("username"),
+            client.get("pppoe_ip"),
+            client.get("router"),
+            "api",
+            down=int(down),
+            up=int(up),
+            session_id=client.get("session_id"),
+        )
         return self.executor.execute(action, force=True)
 
     def _job_disconnect(self, payload):
         client = self.resolve_client(payload)
         if client is None:
             raise ValueError("nie znaleziono sesji (cache) dla podanego ip/login")
-        action = Action("disconnect", client.get("username"), client.get("pppoe_ip"),
-                        client.get("router"), payload.get("reason") or "api")
+        action = Action(
+            "disconnect",
+            client.get("username"),
+            client.get("pppoe_ip"),
+            client.get("router"),
+            payload.get("reason") or "api",
+            session_id=client.get("session_id"),
+        )
         return self.executor.execute(action, force=True)
+
 
     def _job_poll(self, payload):
         return self.ppp.poll_once()

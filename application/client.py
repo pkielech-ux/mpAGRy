@@ -3,7 +3,7 @@
 Konwencje:
   band     - kanonicznie "down/up" w kbps
   uptime   - ZAWSZE sekundy (accel: "58.12:41:32" -> 58*86400+12:41:32)
-  rates    - {'ipv4_inbound': kbps, ...}; inbound = download (tx), outbound = upload (rx)
+  rates    - {'ipv4_inbound': kbps, ...}; na NE8000 outbound = download, inbound = upload
 """
 from __future__ import annotations
 
@@ -24,6 +24,22 @@ PARAM_ALIASES = {
                    "Session-time limit"),
     "time_remain": ("Time remained(s)", "Time remained", "Time remain(s)",
                     "Time Remained(s)", "Time remained (s)"),
+    "session_id": (
+        "Accounting-session-id",
+        "Accounting session ID",
+        "User accounting session ID",
+        "Acct-Session-Id",
+        "Acct-session-id",
+        "AcctSessionId",
+        "Radius accounting session ID",
+    ),
+}
+
+SESSION_ID_NORMALIZED = {
+    "accountingsessionid",
+    "useraccountingsessionid",
+    "acctsessionid",
+    "radiusaccountingsessionid",
 }
 
 _TIME_UNITS = (("day", 86400), ("hour", 3600), ("hr", 3600), ("min", 60), ("sec", 1))
@@ -106,7 +122,23 @@ def clean_value(value):
     if value is None:
         return None
     text = SUFFIX_RE.sub("", str(value)).strip()
-    return None if text in ("", "-") else text
+    return None if text in ("", "-", "none", "null") else text
+
+
+def extract_session_id(params):
+    """Wyciąga Acct-Session-Id ze słownika parametrów routera (Huawei/cache)."""
+    if not isinstance(params, dict) or not params:
+        return None
+    direct = clean_value(_pick(params, PARAM_ALIASES["session_id"]))
+    if direct:
+        return direct
+    for key, value in params.items():
+        norm = re.sub(r"[^a-z0-9]", "", str(key).lower())
+        if norm in SESSION_ID_NORMALIZED:
+            cleaned = clean_value(value)
+            if cleaned:
+                return cleaned
+    return None
 
 
 def parse_time_limit(value):
@@ -135,6 +167,7 @@ class ClientPPPoE:
     # identyfikacja
     id: object = None
     client_id: object = None
+    session_id: str | None = None       # Acct-Session-Id z routera (huawei) / sid (accel)
     username: str = ""
     pppoe_ip: str = ""
     pppoe_ip6: str | None = None
@@ -179,9 +212,12 @@ class ClientPPPoE:
 
     # -------------------------------------------------------------- router
     def apply_huawei_params(self, params, kbyte_bytes=KILOBYTE_BYTES):
-        """Uzupelnia User-Group, limit czasu i realtime z display access-user."""
+        """Uzupelnia session_id, User-Group, limit czasu i realtime z display access-user."""
         if not params:
             return self
+        sid = extract_session_id(params)
+        if sid:
+            self.session_id = sid
         group = clean_value(_pick(params, PARAM_ALIASES["user_group"]))
         if group:
             self.user_group = group
@@ -204,11 +240,7 @@ class ClientPPPoE:
 
     # -------------------------------------------------------------- baza danych
     def merge_db(self, other):
-        """Uzupelnia braki danymi z bazy (ISAS/MMS) - MUTUJE self.
-
-        Wypelnia: client_id, description, band, started oraz self.db
-        (uzywane przez client show: 'band (baza)', abonent, itd.).
-        """
+        """Uzupelnia braki danymi z bazy (ISAS/MMS) - MUTUJE self."""
         if other is None:
             return self
         if self.client_id is None:
@@ -243,11 +275,6 @@ class ClientPPPoE:
         return self
 
     # -------------------------------------------------------------- predkosci
-    # NE8000 (display access-user ... verbose):
-    #   "Ipv4/6 Realtime speed inbound"  = ruch OD klienta  -> upload
-    #   "Ipv4/6 Realtime speed outbound" = ruch DO klienta  -> download
-    # Klucze w self.rates zachowuja terminologie routera (inbound/outbound),
-    # a tlumaczenie na download/upload robia rate_download/rate_upload.
     def rate(self, family="ipv4", direction="inbound"):
         """Surowa wartosc z routera [kbps] w terminologii routera."""
         return self.rates.get("%s_%s" % (family, direction))
@@ -355,6 +382,8 @@ class ClientPPPoE:
 
     # -------------------------------------------------------------- serializacja
     def to_dict(self, include_raw=True):
+        if not self.session_id and self.raw:
+            self.session_id = extract_session_id(self.raw)
         data = asdict(self)
         data["uptime_human"] = self.uptime_human()
         data["band"] = self.band
@@ -367,8 +396,13 @@ class ClientPPPoE:
 
     @classmethod
     def from_dict(cls, data):
+        payload = dict(data or {})
+        if not payload.get("session_id"):
+            sid = payload.get("acct_session_id") or extract_session_id(payload.get("raw") or {})
+            if sid:
+                payload["session_id"] = sid
         known = set(cls.__dataclass_fields__)
-        return cls(**{k: v for k, v in (data or {}).items() if k in known})
+        return cls(**{k: v for k, v in payload.items() if k in known})
 
     def short(self):
         return "%s@%s band=%s src=%s" % (self.username, self.pppoe_ip, self.band,

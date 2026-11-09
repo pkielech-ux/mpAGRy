@@ -805,16 +805,72 @@ class DB:
                 "SELECT * FROM radius.pppoe_acct WHERE ip = %s", (ip,))
         return None
 
-    def session_id(self, username, days=None):
-        """(acctsessionid, nasipaddress, framedipaddress, acctuniqueid) aktywnej sesji."""
-        days = int(days or (self.config.get("radius", {}) or {}).get("active_session_days", 30))
+    def session_id(self, username=None, days=None, ip=None):
+        """Zwraca najnowszą aktywną sesję z radacct:
+        [(acctsessionid, nasipaddress, framedipaddress, acctuniqueid)] lub None.
+        """
+        days = int(
+            days
+            or (self.config.get("radius") or {}).get("active_session_days", 30)
+        )
         since = datetime.now() - timedelta(days=days)
-        rows = self.conn("radius").query(
-            "SELECT acctsessionid, nasipaddress, framedipaddress, acctuniqueid "
-            "FROM radacct WHERE username = %s AND acctstoptime IS NULL "
-            "AND acctstarttime >= %s ORDER BY acctstarttime DESC LIMIT 1",
-            (str(username), since))
-        return rows or None
+        username = str(username or "").strip()
+        ip_text = str(ip or "").strip().split("/", 1)[0] if ip else ""
+
+        conn = self.conn("radius")
+
+        # 1) Jeśli znamy zarówno login, jak i aktualne IP klienta
+        if username and ip_text:
+            rows = conn.query(
+                "SELECT acctsessionid, nasipaddress, framedipaddress, acctuniqueid "
+                "FROM radacct "
+                "WHERE username = %s AND framedipaddress = %s "
+                "AND acctstoptime IS NULL AND acctstarttime >= %s "
+                "ORDER BY acctstarttime DESC LIMIT 1",
+                (username, ip_text, since),
+            )
+            if rows:
+                return rows
+
+        # 2) Najnowsza aktywna sesja po samym loginie (w oknie partycji)
+        if username:
+            rows = conn.query(
+                "SELECT acctsessionid, nasipaddress, framedipaddress, acctuniqueid "
+                "FROM radacct "
+                "WHERE username = %s AND acctstoptime IS NULL "
+                "AND acctstarttime >= %s "
+                "ORDER BY acctstarttime DESC LIMIT 1",
+                (username, since),
+            )
+            if rows:
+                return rows
+
+            # Fallback dla długich sesji (> active_session_days), dokładnie jak w coa.py
+            rows = conn.query(
+                "SELECT acctsessionid, nasipaddress, framedipaddress, acctuniqueid "
+                "FROM radacct "
+                "WHERE username = %s AND acctstoptime IS NULL "
+                "ORDER BY acctstarttime DESC LIMIT 1",
+                (username,),
+            )
+            if rows:
+                return rows
+
+        # 3) Fallback po samym Framed-IP-Address
+        if ip_text:
+            rows = conn.query(
+                "SELECT acctsessionid, nasipaddress, framedipaddress, acctuniqueid "
+                "FROM radacct "
+                "WHERE framedipaddress = %s AND acctstoptime IS NULL "
+                "AND acctstarttime >= %s "
+                "ORDER BY acctstarttime DESC LIMIT 1",
+                (ip_text, since),
+            )
+            if rows:
+                return rows
+
+        return None
+
 
     def isas_speed(self, username):
         return self.conn("isas").query("""

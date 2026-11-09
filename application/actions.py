@@ -3,15 +3,18 @@
 Zasady:
   * accel-ppp (kind=accel): jedno logowanie telnet na router, potem terminate
     dla kazdej sesji (iface lub username). CoA na accel = terminate (reauth).
-  * huawei (kind=huawei): opcjonalnie SSH cut access-user albo RADIUS.
-  * router w trybie "monitor": ZADNA akcja nie jest wysylana, wynik ma
-    status "reported" (raport w /actions, shellu i web).
-  * RADIUS uzywany tylko gdy metoda = radius (domyslnie nie proponowany).
+    Nigdy nie wysyla pakietow RADIUS do accel-ppp.
+  * huawei (kind=huawei): CoA/DM przez RADIUS (lub SSH cut access-user przy
+    jawnie wybranej metodzie ssh). Acct-Session-Id brane najpierw z cache
+    routera, a awaryjnie z radacct.
+  * router w trybie "monitor": ZADNA akcja nie jest wysylana i nic nie trafia
+    do ActionLog (jedynie informacja w logu procesu).
 """
 from __future__ import annotations
 
 import time
 
+from .client import extract_session_id
 from .compare import Action
 from .logger import Logger
 
@@ -35,7 +38,7 @@ class ActionExecutor:
         self.default_method = str((cfg.get("disconnect") or {}).get("method")
                                   or "auto").lower()
 
-    # ------------------------------------------------------------------ router
+    # ------------------------------------------------------------------ router i sesja
     def _router(self, name):
         if self.routers is None or not name:
             return None
@@ -46,16 +49,42 @@ class ActionExecutor:
         if self.cache is None:
             return {}
         try:
-            return self.cache.get(action.ip) or {}
+            if getattr(action, "ip", None):
+                found = self.cache.get(action.ip)
+                if found:
+                    return found
+            if getattr(action, "username", None):
+                by_login = self.cache.by_login(action.username)
+                if by_login:
+                    return by_login[0]
         except Exception:
-            return {}
+            pass
+        return {}
+
+    @staticmethod
+    def _session_id(session, action=None):
+        """Zwraca Acct-Session-Id najpierw z obiektu Action / cache sesji / raw."""
+        if action is not None:
+            direct = getattr(action, "session_id", None)
+            if direct:
+                return str(direct).strip()
+        if isinstance(session, dict) and session:
+            for key in ("session_id", "acct_session_id", "Acct-Session-Id"):
+                value = session.get(key)
+                if value:
+                    return str(value).strip()
+            raw = session.get("raw")
+            if isinstance(raw, dict) and raw:
+                sid = extract_session_id(raw)
+                if sid:
+                    return sid
+        return None
 
     # ------------------------------------------------------------------ cooldown
     def _cooldown_key(self, action):
         return "cooldown:%s:%s" % (action.kind, action.ip)
 
     def _cooled(self, action):
-        """Tylko sprawdza cooldown — nie zapisuje go przed wykonaniem akcji."""
         if self.state is None or not self.cooldown:
             return False
         try:
@@ -65,7 +94,6 @@ class ActionExecutor:
             return False
 
     def _mark_cooldown(self, action):
-        """Cooldown ustawiamy dopiero po potwierdzonym sukcesie."""
         if self.state is None or not self.cooldown:
             return
         try:
@@ -76,30 +104,25 @@ class ActionExecutor:
             )
         except Exception as exc:
             self.logger.display("e3", "cooldown zapis pominiety: %s" % exc, "ACTION")
+
     # ------------------------------------------------------------------ metody
     def _resolve_method(self, action, router, method):
-        method = str(method or self.default_method or "auto").lower()
-
-        # Accel: CoA i Disconnect realizujemy przez Telnet terminate.
         if router is not None and getattr(router, "kind", "") == "accel":
             return "telnet"
 
-        # Zmiana prędkości z watchera musi iść przez RADIUS CoA.
+        requested = str(method or self.default_method or "auto").lower()
+
         if action.kind == "coa":
             return "radius"
 
-        # Auto dla NE8000: Disconnect przez RADIUS.
-        if method in ("auto", ""):
+        if requested in ("auto", ""):
             return "radius"
-
-        if method in ("ssh", "router", "cut"):
+        if requested in ("ssh", "router", "cut"):
             return "ssh"
-        if method in ("radius", "coa", "disconnect"):
+        if requested in ("radius", "disconnect", "coa"):
             return "radius"
-        if method == "telnet":
-            return "telnet"
-
         return "radius"
+
     # ------------------------------------------------------------------ pojedyncza
     def execute(self, action, force=False, method=None):
         started = time.time()
@@ -113,162 +136,426 @@ class ActionExecutor:
         actions = list(actions or [])
         if not actions:
             return []
-        # Ta sama akcja może trafić do executora więcej niż raz.
-        # Nie wysyłamy wtedy ponownie CoA/Disconnect/terminate.
-        unique = []
-        seen = set()
-        for action in actions:
-            key = (
-                action.kind,
-                action.router,
-                str(action.ip or ""),
-                str(action.username or "").lower(),
-                action.down,
-                action.up,
+
+        results = [None] * len(actions)
+        seen = {}
+        unique_by_router = {}
+        router_order = []
+
+        for index, action in enumerate(actions):
+            session = self._session(action)
+            action_router = getattr(action, "router", None)
+            cached_router = (
+                session.get("router")
+                or session.get("router_name")
+                or session.get("nas_router")
             )
-            if key in seen:
-                self.logger.display(
-                    "2v",
-                    "pomijam duplikat %s %s@%s router=%s"
-                    % (action.kind, action.username, action.ip, action.router),
+            router_name = action_router
+            configured_router = self._router(router_name) if router_name else None
+            if configured_router is None and cached_router:
+                router_name = cached_router
+                configured_router = self._router(router_name)
+
+            if configured_router is not None:
+                action.router = configured_router.name
+                router_name = configured_router.name
+
+            router_key = str(router_name or "-").strip().lower()
+            dedupe_key = (
+                str(getattr(action, "kind", "") or "").lower(),
+                router_key,
+                str(getattr(action, "ip", "") or "").strip().lower(),
+                str(getattr(action, "username", "") or "").strip().lower(),
+                getattr(action, "down", None),
+                getattr(action, "up", None),
+            )
+
+            if dedupe_key in seen:
+                results[index] = {
+                    **action.to_dict(),
+                    "status": "skipped",
+                    "reason": "duplikat w tym samym cyklu",
+                    "method": self._resolve_method(action, configured_router, method),
+                    "router": router_name,
+                    "duration_ms": 0,
+                }
+                continue
+
+            seen[dedupe_key] = index
+
+            if router_key not in unique_by_router:
+                unique_by_router[router_key] = {
+                    "router": configured_router,
+                    "router_name": router_name,
+                    "items": [],
+                }
+                router_order.append(router_key)
+
+            unique_by_router[router_key]["items"].append((index, action))
+
+        remaining = []
+        for router_key in router_order:
+            group = unique_by_router[router_key]
+            router = group["router"]
+            items = group["items"]
+
+            if len(remaining) + len(items) > self.max_per_loop:
+                allowed = max(0, self.max_per_loop - len(remaining))
+                rejected = items[allowed:]
+                items = items[:allowed]
+
+                for index, action in rejected:
+                    results[index] = {
+                        **action.to_dict(),
+                        "status": "skipped",
+                        "reason": "max_per_loop limit",
+                        "method": self._resolve_method(action, router, method),
+                        "router": group["router_name"],
+                        "duration_ms": 0,
+                    }
+
+                if rejected:
+                    self.logger.display(
+                        "e1",
+                        "obcinam akcje do limitu max_per_loop=%s" % self.max_per_loop,
+                        "ACTION",
+                    )
+
+            remaining.extend(
+                (index, action, router, group["router_name"])
+                for index, action in items
+            )
+
+        executable_groups = {}
+        executable_order = []
+
+        for index, action, router, router_name in remaining:
+            key = str(router_name or "-").strip().lower()
+            if key not in executable_groups:
+                executable_groups[key] = {
+                    "router": router,
+                    "router_name": router_name,
+                    "items": [],
+                }
+                executable_order.append(key)
+            executable_groups[key]["items"].append((index, action))
+
+        for key in executable_order:
+            group = executable_groups[key]
+            group_items = group["items"]
+            group_actions = [action for _, action in group_items]
+
+            try:
+                group_results = self._run_group(
+                    group["router"],
+                    group_actions,
+                    force=force,
+                    method=method,
+                )
+                group_results = list(group_results or [])
+            except Exception as exc:
+                self.logger.log(
+                    "exception",
+                    "execute_all router=%s: %s" % (group["router_name"] or "-", exc),
                     "ACTION",
                 )
-                continue
-            seen.add(key)
-            unique.append(action)
-        actions = unique
-        if len(actions) > self.max_per_loop:
-            self.logger.display("e1", "obcinam akcje do %s" % self.max_per_loop, "ACTION")
-            actions = actions[: self.max_per_loop]
+                group_results = [
+                    {
+                        **action.to_dict(),
+                        "status": "error",
+                        "method": self._resolve_method(action, group["router"], method),
+                        "router": group["router_name"],
+                        "error": "%s: %s" % (type(exc).__name__, exc),
+                    }
+                    for action in group_actions
+                ]
 
-        groups = {}
-        order = []
-        for action in actions:
-            router = self._router(action.router)
-            name = getattr(router, "name", None) or action.router or "-"
-            if name not in groups:
-                groups[name] = {"router": router, "actions": []}
-                order.append(name)
-            groups[name]["actions"].append(action)
+            for position, (index, action) in enumerate(group_items):
+                if position < len(group_results) and isinstance(group_results[position], dict):
+                    record = dict(group_results[position])
+                else:
+                    record = {
+                        **action.to_dict(),
+                        "status": "error",
+                        "method": self._resolve_method(action, group["router"], method),
+                        "router": group["router_name"],
+                        "error": "executor nie zwrócił wyniku dla tej akcji",
+                    }
 
-        results = []
-        for name in order:
-            group = groups[name]
-            results.extend(self._run_group(group["router"], group["actions"],
-                                           force=force, method=method))
+                record.setdefault("kind", action.kind)
+                record.setdefault("username", action.username)
+                record.setdefault("login", action.username)
+                record.setdefault("ip", action.ip)
+                record.setdefault("router", group["router_name"])
+                record.setdefault(
+                    "method",
+                    self._resolve_method(action, group["router"], method),
+                )
+                results[index] = record
+
+        for index, record in enumerate(results):
+            if record is None:
+                action = actions[index]
+                results[index] = {
+                    **action.to_dict(),
+                    "status": "error",
+                    "error": "brak wyniku wykonania akcji",
+                    "duration_ms": 0,
+                }
+
         return results
 
     def _run_group(self, router, actions, force=False, method=None):
+        if not actions:
+            return []
+
         records = []
         resolved = self._resolve_method(actions[0], router, method)
+        router_name = name_of(router) or actions[0].router
+        router_kind = str(getattr(router, "kind", "") or "").lower()
+        monitor = (
+            router is not None
+            and str(getattr(router, "mode", "") or "").lower() == MONITOR
+        )
 
-        # --- tryb monitor / dry-run: tylko raport
-        monitor = (getattr(router, "mode", "") == MONITOR) if router else False
-        if self.dry_run or monitor:
+        # Monitor lub dry-run: nic nie wysyłamy
+        if monitor or self.dry_run:
             for action in actions:
                 record = action.to_dict()
-                record.update(status="reported" if monitor else "skipped",
-                              reason=("monitor: router tylko raportuje" if monitor
-                                      else "dry_run"),
-                              method=resolved, router=name_of(router) or action.router,
-                              duration_ms=0)
-                if monitor:
-                    record["would"] = "terminate %s @ %s" % (
-                        self._session(action).get("iface") or action.username,
-                        name_of(router) or action.router)
-                    self.logger.display("e3", "MONITOR %s %s@%s -> %s"
-                                        % (name_of(router) or action.router,
-                                           action.username, action.ip, record["would"]),
-                                        "ACTION")
+                record.update({
+                    "router": router_name,
+                    "method": resolved,
+                    "status": "reported" if monitor else "skipped",
+                    "reason": (
+                        "monitor: raport bez wykonania"
+                        if monitor
+                        else "dry_run: pakiet/komenda nie został wysłany"
+                    ),
+                    "duration_ms": 0,
+                })
+
+                if router_kind == "accel":
+                    record["would"] = "terminate przez Telnet"
+                elif action.kind == "coa":
+                    record["would"] = "CoA przez RADIUS"
+                elif resolved == "ssh":
+                    record["would"] = "cut access-user przez SSH"
                 else:
-                    self.logger.display("e1", "DRY-RUN %s %s@%s (%s)"
-                                        % (action.kind, action.username, action.ip,
-                                           resolved), "ACTION")
-                # reported to informacyjny wpis w logu, nie historia wykonanych akcji.
-                if not monitor:
+                    record["would"] = "Disconnect-Request przez RADIUS"
+
+                if monitor:
+                    self.logger.display(
+                        "2v",
+                        "MONITOR %s %s@%s -> %s (%s)"
+                        % (
+                            router_name or "-",
+                            action.username,
+                            action.ip,
+                            record["would"],
+                            action.reason or "-",
+                        ),
+                        "ACTION",
+                    )
+                else:
+                    self.logger.display(
+                        "e1",
+                        "DRY-RUN %s %s@%s router=%s -> %s"
+                        % (
+                            action.kind,
+                            action.username,
+                            action.ip,
+                            router_name or "-",
+                            record["would"],
+                        ),
+                        "ACTION",
+                    )
                     self._store(record)
+
                 records.append(record)
+
             return records
 
-        # --- accel: jedno logowanie telnet, terminate kazdej sesji
-        if router is not None and getattr(router, "kind", "") == "accel":
+        # Accel w trybie enforce: wyłącznie Telnet terminate (jedno logowanie na router)
+        if router_kind == "accel":
+            eligible_actions = []
             sessions = []
+
             for action in actions:
-                session = self._session(action)
                 if not force and self._cooled(action):
                     record = action.to_dict()
-                    record.update(status="skipped", reason="cooldown",
-                                  method="telnet", router=name_of(router))
+                    record.update({
+                        "router": router_name,
+                        "method": "telnet",
+                        "status": "skipped",
+                        "reason": "cooldown: pominięto powtórną akcję",
+                        "duration_ms": 0,
+                    })
                     self._store(record)
                     records.append(record)
                     continue
-                sessions.append({"username": action.username or session.get("username"),
-                                 "iface": session.get("iface") or "",
-                                 "pppoe_ip": action.ip})
-            bulk = router.terminate_batch(sessions, reason=actions[0].reason) if sessions else []
-            for record in bulk:
+
+                session = self._session(action)
+                eligible_actions.append(action)
+                sessions.append({
+                    "username": action.username or session.get("username") or "",
+                    "iface": session.get("iface") or "",
+                    "pppoe_ip": action.ip,
+                })
+
+            if not sessions:
+                return records
+
+            try:
+                bulk_results = router.terminate_batch(
+                    sessions,
+                    reason=actions[0].reason,
+                ) or []
+            except Exception as exc:
+                error = "%s: %s" % (type(exc).__name__, exc)
+                bulk_results = [
+                    {
+                        "login": session.get("username", ""),
+                        "username": session.get("username", ""),
+                        "ip": session.get("pppoe_ip", ""),
+                        "router": router_name,
+                        "method": "telnet",
+                        "status": "error",
+                        "error": error,
+                    }
+                    for session in sessions
+                ]
+
+            for index, action in enumerate(eligible_actions):
+                result = (
+                    bulk_results[index]
+                    if index < len(bulk_results) and isinstance(bulk_results[index], dict)
+                    else {
+                        "status": "error",
+                        "error": "brak wyniku z router.terminate_batch()",
+                    }
+                )
+
+                record = action.to_dict()
+                record.update(result)
+                record.setdefault("username", action.username)
+                record.setdefault("login", action.username)
+                record.setdefault("ip", action.ip)
+                record.setdefault("router", router_name)
                 record["kind"] = "terminate"
-                record["duration_ms"] = 0
+                record["method"] = "telnet"
+                record.setdefault("duration_ms", 0)
 
                 if record.get("status") == "ok":
-                    # Dopasuj wynik do akcji, żeby zapisać cooldown tylko sukcesu.
-                    matched = next(
-                        (
-                            action for action in actions
-                            if action.ip == record.get("ip")
-                               and str(action.username or "").lower()
-                               == str(record.get("username") or record.get("login") or "").lower()
-                        ),
-                        None,
-                    )
-                    if matched is not None:
-                        self._mark_cooldown(matched)
+                    self._mark_cooldown(action)
 
                 if record.get("status") != "reported":
                     self._store(record)
+
                 records.append(record)
+
             return records
 
-        # --- huawei: ssh cut / radius
+        # Huawei: CoA/DM przez RADIUS lub cut przez SSH
         for action in actions:
             started = time.time()
             record = action.to_dict()
-            record["method"] = resolved
-            record["router"] = name_of(router) or action.router
+            record.update({
+                "router": router_name,
+                "method": resolved,
+            })
+
             if not force and self._cooled(action):
-                record.update(status="skipped", reason="cooldown",
-                              duration_ms=int((time.time() - started) * 1000))
+                record.update({
+                    "status": "skipped",
+                    "reason": "cooldown: pominięto powtórną akcję",
+                    "duration_ms": int((time.time() - started) * 1000),
+                })
                 self._store(record)
                 records.append(record)
                 continue
+
             try:
-                if resolved == "ssh" and router is not None:
+                if resolved == "ssh":
+                    if router is None:
+                        raise RuntimeError("brak routera Huawei do wykonania cut przez SSH")
+
                     out = router.cut_access_user(action.username) or {}
-                    record.update(status=out.get("status", "ok"),
-                                  cut=out.get("cut"), output=out.get("output"),
-                                  error=out.get("error"))
-                else:
+                    record.update({
+                        "status": out.get("status", "error"),
+                        "cut": out.get("cut"),
+                        "output": out.get("output"),
+                        "error": out.get("error"),
+                    })
+
+                elif resolved == "radius":
                     if self.radius is None:
                         raise RuntimeError("brak klienta RADIUS")
+
+                    session = self._session(action)
+                    session_id = self._session_id(session, action)
+
                     if action.kind == "coa":
-                        out = self.radius.coa(action.username, action.down, action.up,
-                                              router=action.router)
+                        out = self.radius.coa(
+                            action.username,
+                            action.down,
+                            action.up,
+                            router=router_name or action.router,
+                            ip=action.ip,
+                            session_id=session_id,
+                        )
                     else:
-                        out = self.radius.disconnect(action.username,
-                                                     router=action.router)
-                    record.update(out)
+                        out = self.radius.disconnect(
+                            action.username,
+                            router=router_name or action.router,
+                            ip=action.ip,
+                            session_id=session_id,
+                        )
+
+                    if isinstance(out, dict):
+                        record.update(out)
+                    else:
+                        raise RuntimeError("RadiusControl zwrócił nieprawidłowy wynik")
+                else:
+                    raise RuntimeError("nieobsługiwana metoda akcji: %s" % resolved)
+
             except Exception as exc:
-                record.update(status="error", error="%s: %s"
-                              % (type(exc).__name__, exc))
+                record.update({
+                    "status": "error",
+                    "error": "%s: %s" % (type(exc).__name__, exc),
+                })
+
+            record.setdefault("username", action.username)
+            record.setdefault("login", action.username)
+            record.setdefault("ip", action.ip)
+            record.setdefault("router", router_name)
+            record.setdefault("kind", action.kind)
+            record["method"] = resolved
+            record["duration_ms"] = int((time.time() - started) * 1000)
+
             if record.get("status") == "ok":
                 self._mark_cooldown(action)
-            record["duration_ms"] = int((time.time() - started) * 1000)
+
             level = "p2" if record.get("status") == "ok" else "e2"
-            self.logger.display(level, "%s %s@%s via %s: %s"
-                                % (action.kind, action.username, action.ip, resolved,
-                                   record.get("status")), "ACTION")
+            self.logger.display(
+                level,
+                "%s %s@%s router=%s via %s: %s"
+                % (
+                    action.kind,
+                    action.username,
+                    action.ip,
+                    router_name or "-",
+                    resolved,
+                    record.get("status"),
+                ),
+                "ACTION",
+            )
+
+            if record.get("error"):
+                self.logger.display("e2", "  błąd: %s" % record["error"], "ACTION")
+
             self._store(record)
             records.append(record)
+
         return records
 
     # ------------------------------------------------------------------ log
