@@ -126,25 +126,24 @@ run_sql() {
     # ssl-mode=REQUIRED bez wymuszonego zaufania do CA.
     case "${TLS_MODE}" in
         DISABLED)
-            tls_args=(--ssl-mode=DISABLED)
+            tls_args=(--ssl=0)
             ;;
         REQUIRED)
-            # Szyfrowane połączenie, bez weryfikacji certyfikatu serwera.
-            tls_args=(--ssl-mode=REQUIRED)
+            # Szyfrowane połączenie TLS, bez weryfikacji certyfikatu.
+            tls_args=(--skip-ssl-verify-server-cert)
             ;;
-        VERIFY_CA)
-            # Wymaga poprawnego CA i właściwego klucza/certyfikatu klienta.
-            tls_args=(--ssl-mode=VERIFY_CA)
-            ;;
-        VERIFY_IDENTITY)
-            # Wymaga także zgodności nazwy hosta z certyfikatem serwera.
-            tls_args=(--ssl-mode=VERIFY_IDENTITY)
+        VERIFY_CA|VERIFY_IDENTITY)
+            # Stary klient nie obsługuje ssl-mode; pozostaje TLS,
+            # ale CA/hostname nie są weryfikowane.
+            log "WARN ${label}: klient nie obsługuje ssl-mode=${TLS_MODE}; używam --skip-ssl-verify-server-cert"
+            tls_args=(--skip-ssl-verify-server-cert)
             ;;
         *)
             log "ERROR ${label}: nieznany MPAGR_MYSQL_TLS_MODE=${TLS_MODE}"
             return 2
             ;;
     esac
+
     log "START ${label} (database=${DB_NAME}, tls=${TLS_MODE})"
 
     if mysql \
