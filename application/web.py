@@ -385,8 +385,8 @@ function bulkProgressHtml(job){
         · błędy: <span class="${failed?'err':'dim'}">${failed}</span>
         · zostało: ${remaining}
       </div>
-      <div style="background:#21262d;border-radius:5px;height:18px;margin:10px 0;overflow:hidden">
-        <div style="width:${pct}%;height:100%;background:${failed?'#d29922':'#238636'};transition:width .3s"></div>
+      <div class="bulk-bar">
+        <div class="bulk-fill" style="width:${pct}%;background:${failed?'#d29922':'#238636'}"></div>
       </div>
       <div class="dim">${pct}% · aktualnie: <b>${esc(current)}</b></div>
       <div class="dim" style="margin-top:6px">job: ${esc(job.id||'-')}</div>
@@ -412,33 +412,38 @@ async function pollBulkJob(jobId, container, button){
       if(button) button.disabled=false;
 
       const result=job.result||{};
-      const rows=result.results||[];
-      const failed=rows.filter(r=>
-        !['ok','reported'].includes(String(r.status||''))
-      );
+      const total=Number(job.bulk_total||result.count||0);
+      const ok=Number(job.bulk_ok||result.ok||0);
+      const failed=Number(job.bulk_failed||result.failed||0);
 
       container.insertAdjacentHTML(
         'beforeend',
-        `<div class="${failed.length?'warn':'ok'}">
-          Zakończono: ${Number(job.bulk_ok||0)} OK,
-          ${Number(job.bulk_failed||failed.length)} błędów
+        `<div class="${failed?'warn':'ok'}">
+          Zakończono: ${ok} OK, ${failed} błędów
+          ${total?` (łącznie ${total})`:''}
         </div>`
       );
 
-      if(failed.length){
-        container.insertAdjacentHTML(
-          'beforeend',
-          '<pre>'+esc(failed.map(r=>
-            `${r.login||r.username||'-'} @ ${r.ip||'-'} → ${r.status}`+
-            `${r.error?' ['+r.error+']':''}`
-          ).join('\n'))+'</pre>'
+      const rows=result.results||[];
+      if(rows.length){
+        const bad=rows.filter(r=>
+          !['ok','reported'].includes(String(r.status||''))
         );
+        if(bad.length){
+          container.insertAdjacentHTML(
+            'beforeend',
+            '<pre>'+esc(bad.map(r=>
+              `${r.login||r.username||'-'} @ ${r.ip||'-'} → ${r.status}`+
+              `${r.error?' ['+r.error+']':''}`
+            ).join('\n'))+'</pre>'
+          );
+        }
       }
 
       toast(
-        `<b>Bulk zakończony:</b> ${Number(job.bulk_ok||0)} OK`+
-        (failed.length?` <span class="err">${Number(job.bulk_failed||failed.length)} błędów</span>`:''),
-        failed.length?'err':''
+        `<b>Bulk zakończony:</b> ${ok} OK`+
+        (failed?` <span class="err">${failed} błędów</span>`:''),
+        failed?'err':''
       );
 
       return job;
@@ -447,7 +452,7 @@ async function pollBulkJob(jobId, container, button){
     if(Date.now()-started>15*60*1000){
       if(button) button.disabled=false;
       toast(
-        `<span class="warn">Bulk ${esc(jobId)} przekroczył 15 minut; odśwież podgląd później</span>`,
+        `<span class="warn">Bulk ${esc(jobId)} przekroczył 15 minut</span>`,
         'warn'
       );
       return null;

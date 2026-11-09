@@ -385,26 +385,8 @@ def create_app(app_ctx) -> FastAPI:
             "current_index": 0,
         }
 
-        # Ten payload jest już zapisany przez JobManager.submit(), więc
-        # uzupełniamy go jednorazowo o identyfikator postępu.
-        app_ctx.jobs._update(
-            job["id"],
-            updated=time.time(),
-            bulk_total=len(logins),
-            bulk_done=0,
-            bulk_ok=0,
-            bulk_failed=0,
-            bulk_current=logins[0],
-            bulk_current_index=0,
-            bulk_remaining=len(logins),
-        )
-
         payload = job.get("payload") or {}
         payload["_bulk"] = progress
-        app_ctx.jobs._update(
-            job["id"],
-            payload=json.dumps(payload, default=str),
-        )
 
         if principal is not None:
             auth.account_command(
@@ -535,6 +517,54 @@ def create_app(app_ctx) -> FastAPI:
         found = app_ctx.jobs.get(job_id)
         if found is None:
             raise HTTPException(status_code=404, detail="nieznany job_id")
+
+        if found.get("kind") == "bulk_terminate":
+            try:
+                prefix = app_ctx.cfg.get("redis", {}).get("prefix", "mpagr")
+                progress = app_ctx.r.hgetall("%s:bulk:%s" % (prefix, job_id)) or {}
+            except Exception:
+                progress = {}
+
+            # Progres jest nadpisywany przez worker, więc bierzemy go z Redisa,
+            # a nie z niezmiennego rekordu joba.
+            found.update(progress)
+
+            # Na wypadek braku zapisu postępu nie tracimy wyniku końcowego.
+            result = found.get("result") or {}
+            if result:
+                found.setdefault("count", result.get("count"))
+                found.setdefault("ok", result.get("ok"))
+                found.setdefault("failed", result.get("failed"))
+
+            if found.get("status") in ("done", "done_with_errors", "error"):
+                result = found.get("result") or {}
+                found["bulk_total"] = int(
+                    progress.get("bulk_total")
+                    or found.get("bulk_total")
+                    or result.get("count")
+                    or 0
+                )
+                found["bulk_done"] = int(
+                    progress.get("bulk_done")
+                    or found.get("bulk_done")
+                    or result.get("count")
+                    or 0
+                )
+                found["bulk_ok"] = int(
+                    progress.get("bulk_ok")
+                    if "bulk_ok" in progress
+                    else result.get("ok", 0)
+                )
+                found["bulk_failed"] = int(
+                    progress.get("bulk_failed")
+                    if "bulk_failed" in progress
+                    else result.get("failed", 0)
+                )
+                found["bulk_remaining"] = max(
+                    0,
+                    found["bulk_total"] - found["bulk_done"],
+                )
+
         return found
 
 

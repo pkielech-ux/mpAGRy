@@ -100,7 +100,11 @@ class JobManager:
             handler = self.handlers.get(job["kind"])
             if handler is None:
                 raise ValueError(f"brak handlera dla {job['kind']}")
-            result = handler(job.get("payload") or {})
+
+            payload = dict(job.get("payload") or {})
+            payload["_job_id"] = job_id
+            result = handler(payload)
+
             status = "done"
             if isinstance(result, dict) and result.get("status") == "error":
                 status = "error"

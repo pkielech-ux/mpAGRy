@@ -207,7 +207,7 @@ class MPAGR:
         )
 
     def _job_bulk_terminate(self, payload):
-        """Jeden job = cała paczka. Wykonuje loginy sekwencyjnie."""
+        """Jeden job dla całej paczki; loginy wykonywane sekwencyjnie."""
         logins = [
             str(value).strip()
             for value in (payload.get("logins") or [])
@@ -216,16 +216,32 @@ class MPAGR:
         if not logins:
             raise ValueError("brak loginów do rozłączenia")
 
-        progress = payload.get("_bulk") or {}
+        job_id = str(payload.get("_job_id") or "").strip()
         results = []
 
+        # Startujemy z aktualną wartością zero, bez czytania starego cache.
+        if job_id:
+            self._bulk_progress(
+                job_id,
+                status="running",
+                total=len(logins),
+                done=0,
+                ok=0,
+                failed=0,
+                current=logins[0],
+                current_index=0,
+            )
+
         for index, login in enumerate(logins, start=1):
-            progress.update({
-                "current": login,
-                "current_index": index,
-            })
-            self._bulk_progress(progress, status="running", logins=logins,
-                                results=results)
+            if job_id:
+                self._bulk_progress(
+                    job_id,
+                    status="running",
+                    total=len(logins),
+                    done=index - 1,
+                    current=login,
+                    current_index=index,
+                )
 
             try:
                 result = self.diag.terminate(
@@ -243,6 +259,7 @@ class MPAGR:
                     "results": [{
                         "login": login,
                         "username": login,
+                        "ip": "",
                         "status": "error",
                         "error": "%s: %s" % (type(exc).__name__, exc),
                     }],
@@ -252,68 +269,104 @@ class MPAGR:
                 "login": login,
                 "result": result,
             })
-            self._bulk_progress(progress, status="running", logins=logins,
-                                results=results)
+
+            # Odświeżamy postęp natychmiast po wykonaniu każdej sesji.
+            if job_id:
+                self._bulk_progress(
+                    job_id,
+                    status="running",
+                    total=len(logins),
+                    done=index,
+                    current=login,
+                    current_index=index,
+                    results=results,
+                )
 
         rows = [
             row
             for item in results
             for row in ((item.get("result") or {}).get("results") or [])
         ]
-        failed = [
+        failed_rows = [
             row for row in rows
             if str(row.get("status") or "") not in ("ok", "reported")
         ]
-        status = "error" if failed and len(failed) == len(logins) else "ok"
 
-        progress["current"] = None
-        self._bulk_progress(
-            progress,
-            status="done" if not failed else ("error" if status == "error" else "done_with_errors"),
-            logins=logins,
-            results=results,
-            failed=len(failed),
+        # Jeżeli backend nie zwrócił rows, liczymy błąd na podstawie statusu joba/loginu.
+        if not rows:
+            failed_rows = [
+                item for item in results
+                if str((item.get("result") or {}).get("status") or "") == "error"
+            ]
+
+        ok_count = len(logins) - len(failed_rows)
+        status = "error" if ok_count == 0 else (
+            "done_with_errors" if failed_rows else "ok"
         )
+
+        if job_id:
+            self._bulk_progress(
+                job_id,
+                status="done" if not failed_rows else status,
+                total=len(logins),
+                done=len(logins),
+                ok=ok_count,
+                failed=len(failed_rows),
+                current=None,
+                current_index=len(logins),
+                results=results,
+            )
 
         return {
             "status": status,
-            "count": len(results),
-            "ok": len(results) - len(failed),
-            "failed": len(failed),
+            "count": len(logins),
+            "ok": ok_count,
+            "failed": len(failed_rows),
             "method": payload.get("method", "auto"),
             "results": rows,
             "items": results,
         }
 
-    def _bulk_progress(self, progress, status, logins, results,
-                       failed=None):
-        """Zapisuje postęp bulk w tym samym rekordzie joba w Redis."""
-        job_id = progress.get("job_id")
+    def _bulk_progress(self, job_id, status, total, done,
+                       current=None, current_index=0,
+                       results=None, ok=None, failed=None):
+        """Trwały, aktualny stan postępu bulk w osobnym hashu Redisa."""
         if not job_id:
             return
 
-        total = len(logins)
-        done = len(results)
-        failed_count = failed if failed is not None else sum(
-            1
-            for item in results
-            for row in ((item.get("result") or {}).get("results") or [])
-            if str(row.get("status") or "") not in ("ok", "reported")
-        )
+        if ok is None or failed is None:
+            failed_count = 0
+            for item in results or []:
+                rows = ((item.get("result") or {}).get("results") or [])
+                if rows:
+                    failed_count += sum(
+                        1 for row in rows
+                        if str(row.get("status") or "") not in ("ok", "reported")
+                    )
+                elif str((item.get("result") or {}).get("status") or "") == "error":
+                    failed_count += 1
+            ok_count = max(0, int(done) - failed_count)
+        else:
+            ok_count = int(ok)
+            failed_count = int(failed)
+
+        record = {
+            "id": str(job_id),
+            "status": str(status),
+            "bulk_total": int(total),
+            "bulk_done": int(done),
+            "bulk_ok": int(ok_count),
+            "bulk_failed": int(failed_count),
+            "bulk_remaining": max(0, int(total) - int(done)),
+            "bulk_current": current or "",
+            "bulk_current_index": int(current_index or 0),
+            "updated": time.time(),
+        }
 
         try:
-            self.jobs._update(
-                job_id,
-                status=status,
-                updated=time.time(),
-                bulk_total=total,
-                bulk_done=done,
-                bulk_ok=done - failed_count,
-                bulk_failed=failed_count,
-                bulk_current=progress.get("current") or "",
-                bulk_current_index=progress.get("current_index") or 0,
-                bulk_remaining=max(0, total - done),
-            )
+            key = "mpagr:bulk:%s" % job_id
+            self.r.hset(key, mapping=record)
+            self.r.expire(key, 86400)
         except Exception as exc:
             self.logger.display(
                 "e3", "bulk progress %s: %s" % (job_id, exc), "JOBS"
