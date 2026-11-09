@@ -22,6 +22,8 @@ LOG_DIR="${MPAGR_MAINT_LOG_DIR:-${PROJECT_ROOT}/log}"
 CACHE_DIR="${PROJECT_ROOT}/cache"
 LOG_FILE="${LOG_DIR}/db-maintenance.log"
 LOCK_FILE="${CACHE_DIR}/mpagr-db-maintenance.lock"
+export $(grep -v '^#' /etc/mpagr/mpagr.env | xargs)
+
 
 mkdir -p -- "${LOG_DIR}" "${CACHE_DIR}"
 exec >>"${LOG_FILE}" 2>&1
@@ -108,15 +110,15 @@ def masked(value):
 
 db_user = os.environ.get("MPAGR_DB_USER") or mysql_cfg.get("user")
 db_password = (
-    os.environ.get("MPAGR_DB_PASSWORD")
-    if os.environ.get("MPAGR_DB_PASSWORD") is not None
+    os.environ.get("MPAGR_RADIUS_DB_PASSWORD")
+    if os.environ.get("MPAGR_RADIUS_DB_PASSWORD") is not None
     else mysql_cfg.get("password")
 )
 
 if masked(db_password):
     print(
         "Hasło mysql.radius.password jest puste/zamaskowane. "
-        "Ustaw MPAGR_DB_PASSWORD albo uzupełnij data/config.json.",
+        "Ustaw MPAGR_RADIUS_DB_PASSWORD albo uzupełnij data/config.json.",
         file=sys.stderr,
     )
     sys.exit(3)
