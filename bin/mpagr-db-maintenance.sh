@@ -113,11 +113,39 @@ if [[ -z "${DB_NAME}" ]]; then
     exit 1
 fi
 
+TLS_MODE="${MPAGR_MYSQL_TLS_MODE:-VERIFY_IDENTITY}"
+
 run_sql() {
     local label="$1"
     local sql="$2"
+    local tls_args=()
 
-    log "START ${label} (database=${DB_NAME})"
+    # Przy samopodpisanym certyfikacie pozostaje włączone TLS,
+    # ale certyfikat i nazwa hosta nie są weryfikowane.
+    # Dla infrastruktury wewnętrznej jest to odpowiednik
+    # ssl-mode=REQUIRED bez wymuszonego zaufania do CA.
+    case "${TLS_MODE}" in
+        DISABLED)
+            tls_args=(--ssl-mode=DISABLED)
+            ;;
+        REQUIRED)
+            # Szyfrowane połączenie, bez weryfikacji certyfikatu serwera.
+            tls_args=(--ssl-mode=REQUIRED)
+            ;;
+        VERIFY_CA)
+            # Wymaga poprawnego CA i właściwego klucza/certyfikatu klienta.
+            tls_args=(--ssl-mode=VERIFY_CA)
+            ;;
+        VERIFY_IDENTITY)
+            # Wymaga także zgodności nazwy hosta z certyfikatem serwera.
+            tls_args=(--ssl-mode=VERIFY_IDENTITY)
+            ;;
+        *)
+            log "ERROR ${label}: nieznany MPAGR_MYSQL_TLS_MODE=${TLS_MODE}"
+            return 2
+            ;;
+    esac
+    log "START ${label} (database=${DB_NAME}, tls=${TLS_MODE})"
 
     if mysql \
         --defaults-extra-file="${CNF_FILE}" \
@@ -127,6 +155,7 @@ run_sql() {
         --batch \
         --raw \
         --skip-column-names \
+        "${tls_args[@]}" \
         --execute="${sql}"
     then
         log "OK ${label}"
