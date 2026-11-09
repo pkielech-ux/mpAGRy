@@ -8,6 +8,9 @@ PAGE = r"""<!doctype html>
 <html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MPAGR console</title>
 <style>
+#bulk-progress{position:sticky;top:48px;z-index:7}
+.bulk-bar{height:18px;background:#21262d;border-radius:5px;overflow:hidden;margin:8px 0}
+.bulk-fill{height:100%;background:#238636;transition:width .3s}
 :root{--bg:#0f1115;--fg:#d7dbe0;--dim:#8b949e;--acc:#58a6ff;--ok:#3fb950;--err:#f85149;--warn:#d29922;--bd:#30363d;--panel:#161b22}
 *{box-sizing:border-box}
 body{margin:0;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);color:var(--fg)}
@@ -363,26 +366,143 @@ async function terminateFlow(payload,btn){
   if(btn)btn.disabled=false;
   toast(resultsHtml(res),'');
 }
-async function bulkTerminate(logins,btn){
-  if(!logins.length){ toast('<span class="warn">nie zaznaczono sesji</span>','warn'); return; }
-  if(!confirm(`Rozłączyć ${logins.length} sesji przez RADIUS?`)) return;
-  if(btn)btn.disabled=true;
-  let res;
-  try{
-    res=await api('/diag/terminate/bulk',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({logins:logins,method:'radius'})});
-  }catch(e){ if(btn)btn.disabled=false; toast(`<span class="err">${esc(e.message)}</span>`,'err'); return; }
-  const ids=res.jobs||[]; let done=0, failed=0;
-  for(const id of ids){
-    const job=await pollJob(id,null,true);
-    if(!job) break;
-    done++;
-    if((((job.result||{}).results)||[]).some(r=>r.status!=='ok')) failed++;
+function bulkProgressHtml(job){
+  const total=Number(job.bulk_total||job.count||0);
+  const done=Number(job.bulk_done||0);
+  const ok=Number(job.bulk_ok||0);
+  const failed=Number(job.bulk_failed||0);
+  const remaining=Number(
+    job.bulk_remaining===undefined?Math.max(0,total-done):job.bulk_remaining
+  );
+  const pct=total?Math.min(100,Math.round(done/total*100)):0;
+  const current=job.bulk_current||'-';
+
+  return `
+    <div class="card" style="margin:10px 0">
+      <h3 style="margin-top:0">Rozłączanie zbiorcze — ${esc(job.status||'running')}</h3>
+      <div class="dim">
+        ${done} / ${total} · OK: <span class="ok">${ok}</span>
+        · błędy: <span class="${failed?'err':'dim'}">${failed}</span>
+        · zostało: ${remaining}
+      </div>
+      <div style="background:#21262d;border-radius:5px;height:18px;margin:10px 0;overflow:hidden">
+        <div style="width:${pct}%;height:100%;background:${failed?'#d29922':'#238636'};transition:width .3s"></div>
+      </div>
+      <div class="dim">${pct}% · aktualnie: <b>${esc(current)}</b></div>
+      <div class="dim" style="margin-top:6px">job: ${esc(job.id||'-')}</div>
+    </div>`;
+}
+
+async function pollBulkJob(jobId, container, button){
+  const started=Date.now();
+
+  while(true){
+    let job;
+    try{
+      job=await api('/jobs/'+encodeURIComponent(jobId));
+    }catch(e){
+      if(button) button.disabled=false;
+      toast(`<span class="err">${esc(e.message)}</span>`,'err');
+      return null;
+    }
+
+    container.innerHTML=bulkProgressHtml(job);
+
+    if(job.status==='done'||job.status==='done_with_errors'||job.status==='error'){
+      if(button) button.disabled=false;
+
+      const result=job.result||{};
+      const rows=result.results||[];
+      const failed=rows.filter(r=>
+        !['ok','reported'].includes(String(r.status||''))
+      );
+
+      container.insertAdjacentHTML(
+        'beforeend',
+        `<div class="${failed.length?'warn':'ok'}">
+          Zakończono: ${Number(job.bulk_ok||0)} OK,
+          ${Number(job.bulk_failed||failed.length)} błędów
+        </div>`
+      );
+
+      if(failed.length){
+        container.insertAdjacentHTML(
+          'beforeend',
+          '<pre>'+esc(failed.map(r=>
+            `${r.login||r.username||'-'} @ ${r.ip||'-'} → ${r.status}`+
+            `${r.error?' ['+r.error+']':''}`
+          ).join('\n'))+'</pre>'
+        );
+      }
+
+      toast(
+        `<b>Bulk zakończony:</b> ${Number(job.bulk_ok||0)} OK`+
+        (failed.length?` <span class="err">${Number(job.bulk_failed||failed.length)} błędów</span>`:''),
+        failed.length?'err':''
+      );
+
+      return job;
+    }
+
+    if(Date.now()-started>15*60*1000){
+      if(button) button.disabled=false;
+      toast(
+        `<span class="warn">Bulk ${esc(jobId)} przekroczył 15 minut; odśwież podgląd później</span>`,
+        'warn'
+      );
+      return null;
+    }
+
+    await sleep(1000);
   }
-  if(btn)btn.disabled=false;
-  toast(`<b>Bulk terminate:</b> ${done}/${ids.length} OK`+
-    (failed?` <span class="err">błędy: ${failed}</span>`:''),failed?'err':'');
-  runShow(null);
+}
+
+async function bulkTerminate(logins,btn){
+  if(!logins.length){
+    toast('<span class="warn">nie zaznaczono sesji</span>','warn');
+    return;
+  }
+
+  if(!confirm(`Rozłączyć ${logins.length} sesji?`)) return;
+
+  if(btn) btn.disabled=true;
+
+  const old=$('#bulk-progress');
+  if(old) old.remove();
+
+  const box=document.createElement('div');
+  box.id='bulk-progress';
+  const anchor=$('#out')||$('#view');
+  anchor.parentNode.insertBefore(box,anchor);
+
+  box.innerHTML=
+    '<div class="card"><b>Tworzenie zadania zbiorczego…</b></div>';
+
+  let response;
+  try{
+    response=await api('/diag/terminate/bulk',{
+      method:'POST',
+      headers:{'content-type':'application/json'},
+      body:JSON.stringify({
+        logins:logins,
+        method:'auto'
+      })
+    });
+  }catch(e){
+    if(btn) btn.disabled=false;
+    toast(`<span class="err">${esc(e.message)}</span>`,'err');
+    return;
+  }
+
+  const jobId=response.job_id||(response.jobs||[])[0];
+  if(!jobId){
+    if(btn) btn.disabled=false;
+    toast('<span class="err">API nie zwróciło job_id dla bulk</span>','err');
+    return;
+  }
+
+  await pollBulkJob(jobId,box,btn);
+  refreshStatus();
 }
 async function routerMassTerminate(btn){
   const rn=($('#rw')&&$('#rw').value)||'';

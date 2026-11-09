@@ -22,7 +22,7 @@ from .radius import RadiusControl
 from .redis_server import RedisGuard
 from .router import RouterPool
 from .cache import ActionLog, HistoryStore, SessionCache, StateStore
-
+import time
 
 VERSION = "2.0.0"
 
@@ -83,6 +83,7 @@ class MPAGR:
 
         self.diag = Diagnostics(self, self.logger)
         self.jobs.register("terminate", self._job_terminate)
+        self.jobs.register("bulk_terminate", self._job_bulk_terminate)
 
         self._threads = {}
         self._lock_fh = None
@@ -204,6 +205,119 @@ class MPAGR:
             dry_run=payload.get("dry_run"),
             reason=payload.get("reason") or "api",
         )
+
+    def _job_bulk_terminate(self, payload):
+        """Jeden job = cała paczka. Wykonuje loginy sekwencyjnie."""
+        logins = [
+            str(value).strip()
+            for value in (payload.get("logins") or [])
+            if str(value).strip()
+        ]
+        if not logins:
+            raise ValueError("brak loginów do rozłączenia")
+
+        progress = payload.get("_bulk") or {}
+        results = []
+
+        for index, login in enumerate(logins, start=1):
+            progress.update({
+                "current": login,
+                "current_index": index,
+            })
+            self._bulk_progress(progress, status="running", logins=logins,
+                                results=results)
+
+            try:
+                result = self.diag.terminate(
+                    "login",
+                    login,
+                    payload.get("router"),
+                    method=payload.get("method", "auto"),
+                    force=True,
+                    dry_run=payload.get("dry_run"),
+                    reason=payload.get("reason") or "bulk-web",
+                )
+            except Exception as exc:
+                result = {
+                    "status": "error",
+                    "results": [{
+                        "login": login,
+                        "username": login,
+                        "status": "error",
+                        "error": "%s: %s" % (type(exc).__name__, exc),
+                    }],
+                }
+
+            results.append({
+                "login": login,
+                "result": result,
+            })
+            self._bulk_progress(progress, status="running", logins=logins,
+                                results=results)
+
+        rows = [
+            row
+            for item in results
+            for row in ((item.get("result") or {}).get("results") or [])
+        ]
+        failed = [
+            row for row in rows
+            if str(row.get("status") or "") not in ("ok", "reported")
+        ]
+        status = "error" if failed and len(failed) == len(logins) else "ok"
+
+        progress["current"] = None
+        self._bulk_progress(
+            progress,
+            status="done" if not failed else ("error" if status == "error" else "done_with_errors"),
+            logins=logins,
+            results=results,
+            failed=len(failed),
+        )
+
+        return {
+            "status": status,
+            "count": len(results),
+            "ok": len(results) - len(failed),
+            "failed": len(failed),
+            "method": payload.get("method", "auto"),
+            "results": rows,
+            "items": results,
+        }
+
+    def _bulk_progress(self, progress, status, logins, results,
+                       failed=None):
+        """Zapisuje postęp bulk w tym samym rekordzie joba w Redis."""
+        job_id = progress.get("job_id")
+        if not job_id:
+            return
+
+        total = len(logins)
+        done = len(results)
+        failed_count = failed if failed is not None else sum(
+            1
+            for item in results
+            for row in ((item.get("result") or {}).get("results") or [])
+            if str(row.get("status") or "") not in ("ok", "reported")
+        )
+
+        try:
+            self.jobs._update(
+                job_id,
+                status=status,
+                updated=time.time(),
+                bulk_total=total,
+                bulk_done=done,
+                bulk_ok=done - failed_count,
+                bulk_failed=failed_count,
+                bulk_current=progress.get("current") or "",
+                bulk_current_index=progress.get("current_index") or 0,
+                bulk_remaining=max(0, total - done),
+            )
+        except Exception as exc:
+            self.logger.display(
+                "e3", "bulk progress %s: %s" % (job_id, exc), "JOBS"
+            )
 
     def diag_refresh(self, router=None):
         """Synchroniczne odświeżenie cache (dla shell)."""

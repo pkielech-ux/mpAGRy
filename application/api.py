@@ -7,6 +7,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+import json
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -62,8 +63,8 @@ class TerminateRequest(BaseModel):
 class BulkTerminateRequest(BaseModel):
     logins: list[str] = Field(default_factory=list)
     method: str = "auto"
+    router: Optional[str] = None
     dry_run: Optional[bool] = None
-
 
 def _log_files(limit_files=10):
     cfg_dir = resolve("log")
@@ -345,23 +346,80 @@ def create_app(app_ctx) -> FastAPI:
                                  "%s=%s %s" % (body.field, body.match, body.method),
                                  status=result.get("status", "?"))
         return result
-
     @api.post("/diag/terminate/bulk", dependencies=[write])
-    def diag_terminate_bulk(body: BulkTerminateRequest, principal=Depends(principal_of)):
-        logins = [str(x).strip() for x in (body.logins or []) if str(x).strip()]
+    def diag_terminate_bulk(body: BulkTerminateRequest,
+                            principal=Depends(principal_of)):
+        logins = [
+            str(value).strip()
+            for value in (body.logins or [])
+            if str(value).strip()
+        ]
+        logins = list(dict.fromkeys(logins))
+
         if not logins:
             raise HTTPException(status_code=422, detail="brak loginow")
         if len(logins) > 500:
-            raise HTTPException(status_code=422, detail="maksymalnie 500 sesji na raz")
-        jobs = []
-        for login in dict.fromkeys(logins):
-            jobs.append(app_ctx.jobs.submit("terminate", {
-                "field": "login", "match": login, "method": "auto",
-                "force": True, "dry_run": body.dry_run, "reason": "bulk-web"}))
+            raise HTTPException(
+                status_code=422,
+                detail="maksymalnie 500 sesji na raz",
+            )
+
+        job = app_ctx.jobs.submit("bulk_terminate", {
+            "logins": logins,
+            "method": body.method or "auto",
+            "router": body.router,
+            "dry_run": body.dry_run,
+            "reason": "bulk-web",
+            "_bulk": {},
+        })
+
+        if not job:
+            raise HTTPException(
+                status_code=500,
+                detail="nie udalo sie utworzyc zadania bulk",
+            )
+
+        progress = {
+            "job_id": job.get("id"),
+            "current": logins[0],
+            "current_index": 0,
+        }
+
+        # Ten payload jest już zapisany przez JobManager.submit(), więc
+        # uzupełniamy go jednorazowo o identyfikator postępu.
+        app_ctx.jobs._update(
+            job["id"],
+            updated=time.time(),
+            bulk_total=len(logins),
+            bulk_done=0,
+            bulk_ok=0,
+            bulk_failed=0,
+            bulk_current=logins[0],
+            bulk_current_index=0,
+            bulk_remaining=len(logins),
+        )
+
+        payload = job.get("payload") or {}
+        payload["_bulk"] = progress
+        app_ctx.jobs._update(
+            job["id"],
+            payload=json.dumps(payload, default=str),
+        )
+
         if principal is not None:
-            auth.account_command(principal, "terminate-bulk", "%s sesji" % len(jobs))
-        return {"status": "queued", "count": len(jobs),
-                "jobs": [j.get("id") for j in jobs if j]}
+            auth.account_command(
+                principal,
+                "terminate-bulk",
+                "%s sesji" % len(logins),
+            )
+
+        return {
+            "status": "queued",
+            "count": len(logins),
+            "job_id": job.get("id"),
+            "jobs": [job.get("id")],
+            "poll": "/jobs/%s" % job.get("id"),
+        }
 
     # -------------------------------------------------------------- NAT444
     @api.post("/diag/refresh", dependencies=[write])

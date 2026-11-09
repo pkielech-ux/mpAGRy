@@ -101,10 +101,19 @@ class JobManager:
             if handler is None:
                 raise ValueError(f"brak handlera dla {job['kind']}")
             result = handler(job.get("payload") or {})
-            self._update(job_id, status="done",
-                         result=json.dumps(result, default=str),
-                         updated=time.time(),
-                         duration_ms=int((time.time() - started) * 1000))
+            status = "done"
+            if isinstance(result, dict) and result.get("status") == "error":
+                status = "error"
+            elif isinstance(result, dict) and result.get("failed"):
+                status = "done_with_errors"
+
+            self._update(
+                job_id,
+                status=status,
+                result=json.dumps(result, default=str),
+                updated=time.time(),
+                duration_ms=int((time.time() - started) * 1000),
+            )
         except Exception as exc:
             self.logger.log("exception", f"job {job_id}: {exc}", "JOBS")
             self._update(job_id, status="error", error=str(exc), updated=time.time())
