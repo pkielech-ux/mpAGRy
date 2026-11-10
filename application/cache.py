@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from uuid import uuid4
+from datetime import datetime
 
 
 class _Base:
@@ -228,25 +229,34 @@ class HistoryStore(_Base):
         return 0
 
     def series(self, login, since=None, limit=None) -> list:
-        """Seria czasowa jednego loginu z SQL, rosnąco po czasie."""
+        """Seria czasowa loginu z agry.session_history.
+
+        Mapowanie tabeli:
+          pppoe_ip -> ip (wymagane przez timeline)
+          ip6_dp   -> ip6dp (wymagane przez timeline)
+          ts DATETIME -> timestamp float
+        """
         if not self.enabled or not login or self.db is None:
             return []
 
         limit = max(1, min(int(limit or self.max_samples), 50000))
-        since = float(since or 0)
+        since_ts = float(since or 0)
+        since_dt = datetime.fromtimestamp(since_ts).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ) if since_ts else "1970-01-01 00:00:00"
 
         sql = (
-            "SELECT ts, ip, ip6, ip6dp, band, state, router, uptime, "
-            "started, rx_bytes, tx_bytes "
-            "FROM session_history "
+            "SELECT ts, pppoe_ip, ip6, ip6_dp, band, state, router, uptime, "
+            "rx_bytes, tx_bytes "
+            "FROM agry.session_history "
             "WHERE login = %s AND ts >= %s "
             "ORDER BY ts ASC LIMIT %s"
         )
 
         try:
-            return self.db.conn("radius").query_dict(
+            rows = self.db.conn("agry").query_dict(
                 sql,
-                (str(login).lower(), since, limit),
+                (str(login).strip().lower(), since_dt, limit),
             ) or []
         except Exception as exc:
             logger = getattr(self.db, "logger", None)
@@ -257,3 +267,41 @@ class HistoryStore(_Base):
                     "HISTORY",
                 )
             return []
+
+        output = []
+        for row in rows:
+            ts = row.get("ts")
+            if isinstance(ts, datetime):
+                timestamp = ts.timestamp()
+            else:
+                try:
+                    timestamp = datetime.fromisoformat(str(ts)).timestamp()
+                except (TypeError, ValueError):
+                    continue
+
+            state = row.get("state")
+            band = row.get("band")
+            started = (
+                None
+                if state in (None, "") and band in (None, "")
+                else (
+                    str(state).lower() in ("active", "up", "established", "online")
+                    and str(band or "") != "64/64"
+                )
+            )
+
+            output.append({
+                "ts": timestamp,
+                "ip": row.get("pppoe_ip"),
+                "ip6": row.get("ip6"),
+                "ip6dp": row.get("ip6_dp"),
+                "band": band,
+                "state": state,
+                "router": row.get("router"),
+                "uptime": row.get("uptime"),
+                "started": started,
+                "rx_bytes": int(row.get("rx_bytes") or 0),
+                "tx_bytes": int(row.get("tx_bytes") or 0),
+            })
+
+        return output
