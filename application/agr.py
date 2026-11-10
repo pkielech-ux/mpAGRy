@@ -45,6 +45,7 @@ class MPAGR:
         self.action_log = ActionLog(self.r, prefix)
         self.logger.attach_redis(self.r, f"{prefix}:log")
 
+
         Mem.bind(self.cfg, self.state)
 
         self.db = DB(self.cfg, self.logger)
@@ -52,12 +53,13 @@ class MPAGR:
         self.comparator = Comparator(self.cfg, self.logger)
 
         hist_cfg = ((self.cfg.get("pppoe") or {}).get("history") or {})
-        self.history = HistoryStore(self.r, prefix=prefix,
-                                    ttl_days=int(hist_cfg.get("days", 7)),
-                                    max_samples=int(hist_cfg.get("max_samples", 5000)),
-                                    heartbeat=int(hist_cfg.get("heartbeat", 300)),
-                                    enabled=bool(hist_cfg.get("enabled", True)))
 
+        self.history = HistoryStore(
+            self.r,
+            prefix=prefix,
+            config=hist_cfg,
+            db=self.db,
+        )
         self.radius = RadiusControl(self.cfg, self.logger, self.db, state=self.state,
                                     nas_resolver=self._nas_for_router)
         self.executor = ActionExecutor(

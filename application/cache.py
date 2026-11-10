@@ -78,19 +78,53 @@ class StateStore(_Base):
 class SessionCache(_Base):
     """Aktualne sesje PPPoE z routerów: hash ip -> json."""
 
-    def put_many(self, clients: dict, meta: dict | None = None, include_raw: bool = True):
+    def put_many(self, clients: dict, meta: dict | None = None,
+                 include_raw: bool = True):
+        """Aktualny snapshot: jeden rekord JSON na aktywną sesję."""
         key = self.key("cache", "sessions")
-        pipe = self.r.pipeline()
-        pipe.delete(key)
-        if clients:
-            mapping = {ip: json.dumps(c.to_dict(include_raw=include_raw), default=str)
-                       for ip, c in clients.items()}
-            pipe.hset(key, mapping=mapping)
-        pipe.set(self.key("cache", "sessions_ts"), time.time())
+        current_ips = set(clients or {})
+
+        # Usuwamy tylko sesje, których nie ma w aktualnym odczycie.
+        try:
+            previous_ips = set(self.r.hkeys(key) or [])
+            stale_ips = sorted(previous_ips - current_ips)
+        except Exception:
+            stale_ips = []
+
+        serialized = [
+            (
+                ip,
+                json.dumps(
+                    client.to_dict(include_raw=include_raw),
+                    default=str,
+                ),
+            )
+            for ip, client in (clients or {}).items()
+        ]
+
+        # Mniejsze pakiety nie blokują Redisa jednym wielkim pipeline.
+        chunk_size = 1000
+        for offset in range(0, len(serialized), chunk_size):
+            chunk = serialized[offset:offset + chunk_size]
+            if chunk:
+                self.r.hset(key, mapping=dict(chunk))
+
+        if stale_ips:
+            for offset in range(0, len(stale_ips), chunk_size):
+                self.r.hdel(
+                    key,
+                    *stale_ips[offset:offset + chunk_size],
+                )
+
+        self.r.set(self.key("cache", "sessions_ts"), time.time())
+
         if meta:
-            pipe.set(self.key("cache", "sessions_meta"), json.dumps(meta, default=str))
-        pipe.execute()
-        return len(clients)
+            self.r.set(
+                self.key("cache", "sessions_meta"),
+                json.dumps(meta, default=str),
+            )
+
+        return len(current_ips)
 
     def all(self) -> dict:
         raw = self.r.hgetall(self.key("cache", "sessions")) or {}
@@ -164,84 +198,62 @@ class ActionLog(_Base):
                 return item
         return None
 
-
 class HistoryStore(_Base):
-    """Próbki sesji w Redisie: adresacja, prędkość, aktywność (dla timeline)."""
+    """Odczyt historii z SQL.
 
-    def __init__(self, client, prefix="mpagr", ttl_days=7, max_samples=5000,
-                 heartbeat=300, enabled=True):
+        Od tej wersji historia NIE jest zapisywana do `mpagr:hist:*`.
+        Aktualne sesje pozostają w SessionCache, a dane historyczne w tabeli
+        session_history, zapisywanej przez application/history.py.
+    """
+
+    def __init__(self, client, prefix="mpagr", config=None, db=None, **legacy):
         super().__init__(client, prefix)
-        self.ttl_days = int(ttl_days)
-        self.max_samples = int(max_samples)
-        self.heartbeat = int(heartbeat)
-        self.enabled = bool(enabled)
-
-    def _key(self, login):
-        return self.key("hist", str(login).lower())
-
-    @staticmethod
-    def _fingerprint(client):
-        return json.dumps([
-            client.pppoe_ip, client.pppoe_ip6, client.pppoe_ip6_dp,
-            client.band, client.state, client.router, client.started,
-        ], default=str, sort_keys=True)
-
+        self.config = dict(config or {})
+        self.backend = str(
+            self.config.get("backend", "sql")
+        ).strip().lower()
+        self.enabled = bool(self.config.get("enabled", True))
+        self.max_samples = int(
+            self.config.get("max_samples")
+            or legacy.get("max_samples", 5000)
+        )
+        self.db = db
 
     def sample(self, clients, force=False) -> int:
-        if not self.enabled or not clients:
-            return 0
-        now = time.time()
-        try:
-            last = self.r.hgetall(self.key("histlast")) or {}
-        except Exception:
-            last = {}
-        pipe = self.r.pipeline()
-        written = 0
-        updates = {}
-        for ip, client in clients.items():
-            login = (client.username or ip).lower()
-            fingerprint = self._fingerprint(client)
-            try:
-                previous = json.loads(last.get(login) or "{}")
-            except (TypeError, json.JSONDecodeError):
-                previous = {}
-            changed = previous.get("fp") != fingerprint
-            stale = (now - float(previous.get("ts") or 0)) >= self.heartbeat
-            if not (force or changed or stale):
-                continue
-            payload = json.dumps({
-                "ts": round(now, 1),
-                "ip": client.pppoe_ip,
-                "ip6": client.pppoe_ip6,
-                "ip6dp": client.pppoe_ip6_dp,
-                "band": client.band,
-                "state": client.state,
-                "router": client.router,
-                "uptime": client.uptime,
-                "started": client.started,
-                "rx_bytes": int(client.rx_bytes or 0),
-                "tx_bytes": int(client.tx_bytes or 0),
-            }, default=str)
+        """Zgodność z dotychczasowym interfejsem.
 
-            key = self._key(login)
-            pipe.zadd(key, {payload: now})
-            pipe.zremrangebyscore(key, 0, now - self.ttl_days * 86400)
-            pipe.zremrangebyrank(key, 0, -(self.max_samples + 1))
-            updates[login] = json.dumps({"ts": now, "fp": fingerprint})
-            written += 1
-        if written:
-            pipe.hset(self.key("histlast"), mapping=updates)
-            pipe.execute()
-        return written
+        Nie zapisujemy już próbek do Redisa. Zapis wykonuje osobno
+        application/history.py w PPP.poll_once().
+        """
+        return 0
 
     def series(self, login, since=None, limit=None) -> list:
-        limit = int(limit or self.max_samples)
-        raw = self.r.zrangebyscore(self._key(login), since or 0, "+inf",
-                                   start=0, num=limit) or []
-        out = []
-        for item in raw:
-            try:
-                out.append(json.loads(item))
-            except (TypeError, json.JSONDecodeError):
-                continue
-        return out
+        """Seria czasowa jednego loginu z SQL, rosnąco po czasie."""
+        if not self.enabled or not login or self.db is None:
+            return []
+
+        limit = max(1, min(int(limit or self.max_samples), 50000))
+        since = float(since or 0)
+
+        sql = (
+            "SELECT ts, ip, ip6, ip6dp, band, state, router, uptime, "
+            "started, rx_bytes, tx_bytes "
+            "FROM session_history "
+            "WHERE login = %s AND ts >= %s "
+            "ORDER BY ts ASC LIMIT %s"
+        )
+
+        try:
+            return self.db.conn("radius").query_dict(
+                sql,
+                (str(login).lower(), since, limit),
+            ) or []
+        except Exception as exc:
+            logger = getattr(self.db, "logger", None)
+            if logger is not None:
+                logger.display(
+                    "e3",
+                    "history.series %s: %s" % (login, exc),
+                    "HISTORY",
+                )
+            return []

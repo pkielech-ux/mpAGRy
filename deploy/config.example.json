@@ -157,7 +157,7 @@
     "sources": ["isas", "mms", "wwnet", "test", "deny"],
     "missing_guard": { "enabled": true, "max_actions": 25, "max_ratio": 0.3 },
     "queues": { "max_per_loop": 100 },
-    "history": { "enabled": true, "days": 30, "max_samples": 30000, "heartbeat": 60 },
+    "history": { "enabled": true, "days": 30,  "backend": "sql", "max_samples": 30000, "heartbeat": 60 },
     "diagnostics": {
       "nat444_days": 7,
       "timeline_days": 7,
