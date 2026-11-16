@@ -23,6 +23,7 @@ from .redis_server import RedisGuard
 from .router import RouterPool
 from .cache import ActionLog, HistoryStore, SessionCache, StateStore
 import time
+from .telemetry import TelemetryServer, TelemetryStore
 
 VERSION = "2.0.0"
 
@@ -44,7 +45,9 @@ class MPAGR:
         self.cache = SessionCache(self.r, prefix)
         self.action_log = ActionLog(self.r, prefix)
         self.logger.attach_redis(self.r, f"{prefix}:log")
-
+        self.telemetry_store = TelemetryStore(self.cfg, self.logger)
+        self.telemetry_server = TelemetryServer(self.telemetry_store, self.cfg, self.logger)
+        self.routers = RouterPool(self.cfg, self.logger, telemetry_store=self.telemetry_store)
 
         Mem.bind(self.cfg, self.state)
 
@@ -397,6 +400,7 @@ class MPAGR:
             "pid": os.getpid(),
             "uptime": Mem.uptime(),
             "verbose": self.cfg.get("verbose"),
+            "telemetry": self.telemetry_server.status(),
             "sleep_time": self.cfg.get("sleep_time"),
             "redis": {"available": self.redis_guard.is_available(),
                       "queue_jobs": self.jobs.size()},
@@ -454,6 +458,7 @@ class MPAGR:
 
         sleep_time = int(self.cfg.get("sleep_time", 90))
         self.logger.display("p1", f"main loop start (sleep_time={sleep_time}s)", "MAIN")
+        self.telemetry_server.start()
 
         try:
             while True:
@@ -490,4 +495,5 @@ class MPAGR:
         self.routers.close()
         self.db.close()
         self.release_lock()
+        self.telemetry_server.stop()
         self.logger.display("p2", "shutdown complete", "MAIN")

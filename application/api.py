@@ -713,6 +713,21 @@ def create_app(app_ctx) -> FastAPI:
         return Response(content=render_metrics(app_ctx, cfg),
                         media_type="text/plain; version=0.0.4; charset=utf-8")
 
+    @api.post("/telemetry/ingest", dependencies=[write])
+    async def telemetry_ingest(request: Request, router: Optional[str] = None):
+        store = getattr(app_ctx, "telemetry_store", None)
+        if store is None:
+            raise HTTPException(status_code=501, detail="telemetria nie jest aktywna")
+        body = await request.body()
+        peer_ip = request.client.host if request.client else None
+        count = store.ingest_json(body, router_hint=router, peer_ip=peer_ip)
+        return {"status": "ok", "ingested": count, "router": router}
+
+    @api.get("/telemetry/status", dependencies=[read])
+    def telemetry_status():
+        srv = getattr(app_ctx, "telemetry_server", None)
+        return srv.status() if srv else {"enabled": False}
+
     api.include_router(create_web_router(app_ctx))
     api.include_router(create_grafana_router(app_ctx, read))
 

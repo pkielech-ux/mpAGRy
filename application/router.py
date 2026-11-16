@@ -1,8 +1,10 @@
-"""SSH do Huawei NE8000 + RouterPool (wiele AGR równolegle)."""
+"""SSH do Huawei NE8000 + tryby odczytu (bulk / cid / interface / telemetry / auto) + RouterPool."""
 from __future__ import annotations
 
 import ipaddress
+import queue
 import re
+import socket
 import threading
 import time
 
@@ -12,7 +14,9 @@ from .accel import AccelRouter
 from .client import ClientPPPoE, extract_session_id
 from .logger import Logger
 
-PROMPT_RE = re.compile(r"[\r\n][<\[][^\r\n<>\[\]]+[>\]]\s*$")
+PROMPT_RE = re.compile(r"(?:^|[\r\n])[<\[][^\r\n<>\[\]]+[>\]]\s*$")
+PROMPT_ANY_RE = re.compile(r"(?:^|[\r\n])[<\[][^\r\n<>\[\]]+[>\]]")
+PROMPT_NAME_RE = re.compile(r"[<\[][~\*]?([^\r\n<>\[\]]+)[>\]]\s*$")
 MORE_RE = re.compile(r"-+\s*More\s*-+", re.IGNORECASE)
 SEPARATOR_RE = re.compile(r"^\s*-{5,}\s*$")
 PROMPT_LINE_RE = re.compile(r"^[<\[][^<>\[\]]+[>\]]")
@@ -21,7 +25,25 @@ SAFE_USERNAME_RE = re.compile(r"^[\w.@\-+]+$")
 SUFFIX_RE = re.compile(r"\(.*?\)\s*$")
 COUNTER_RE = re.compile(r"\((\d+),(\d+)\)")
 DIGITS_RE = re.compile(r"^\d+")
+IFACE_TOKEN_RE = re.compile(
+    r"^(?:VE|Virtual-Ethernet|Eth-Trunk|GE|GigabitEthernet|XGigabitEthernet|100GE|400GE|50GE|25GE|10GE)\S+",
+    re.I,
+)
 
+
+IFACE_EXPAND_RULES = (
+    (re.compile(r"^VE(?=\d)", re.I), "Virtual-Ethernet"),
+    (re.compile(r"^GE(?=\d)", re.I), "GigabitEthernet"),
+    (re.compile(r"^XGE(?=\d)", re.I), "XGigabitEthernet"),
+    (re.compile(r"^FE(?=\d)", re.I), "FastEthernet"),
+    (re.compile(r"^ET(?=\d)", re.I), "Eth-Trunk"),
+)
+
+IFACE_TOKEN_RE = re.compile(
+    r"^(?:VE|Virtual-Ethernet|PW-VE|Global-VE|Eth-Trunk|ET|GE|GigabitEthernet|"
+    r"XGE|XGigabitEthernet|FE|FastEthernet|400GE|100GE|50GE|40GE|25GE|10GE)\d\S*",
+    re.I,
+)
 
 def split_kv(line):
     """'Klucz : wartość' - dzieli na pierwszym dwukropku poza nawiasami."""
@@ -35,6 +57,14 @@ def split_kv(line):
             return line[:i].strip(), line[i + 1:].strip()
     return None
 
+def normalize_huawei_interface(iface: str) -> str:
+    text = str(iface or "").strip()
+    if not text:
+        return text
+    for rx, full_prefix in IFACE_EXPAND_RULES:
+        if rx.match(text):
+            return rx.sub(full_prefix, text, count=1)
+    return text
 
 def _clean(value):
     if value is None:
@@ -65,8 +95,103 @@ def _default_ip6_network(value):
     return str(ipaddress.ip_network(value, strict=False))
 
 
+def parse_cid_table(raw: str) -> list[int]:
+    """Parsuje 'The used CID table are :' z 'disp access-user'."""
+    collecting = False
+    parts = []
+    for line in (raw or "").splitlines():
+        stripped = line.strip()
+        if not collecting:
+            if "the used cid table are" in stripped.lower():
+                collecting = True
+                if ":" in stripped:
+                    parts.append(stripped.split(":", 1)[1])
+            continue
+        if not stripped or SEPARATOR_RE.match(stripped) or PROMPT_LINE_RE.match(stripped):
+            break
+        parts.append(stripped)
+
+    joined = re.sub(r"\s+", "", "".join(parts))
+    if not joined:
+        return []
+
+    cids = set()
+    for token in joined.split(","):
+        if not token:
+            continue
+        if "-" in token:
+            a, b = token.split("-", 1)
+            if a.isdigit() and b.isdigit():
+                start, end = int(a), int(b)
+                if start <= end:
+                    cids.update(range(start, end + 1))
+        elif token.isdigit():
+            cids.add(int(token))
+    return sorted(cids)
+
+
+def parse_pppoe_brief_cids(raw: str) -> tuple[list[int], list[str], int | None]:
+    """Parsuje krótką tabelę 'display access-user user-type pppoe'.
+
+    Zwraca: (lista_aktywnych_CID, lista_unikalnych_interfejsów, total_z_podsumowania).
+    Daje dokładną listę sesji PPPoE bez pustych zakresów z 'The used CID table'.
+    """
+    cids: list[int] = []
+    ifaces: list[str] = []
+    seen_cids: set[int] = set()
+    seen_ifaces: set[str] = set()
+    in_table = False
+    total_reported: int | None = None
+
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if ("userid" in low or "cid" in low or "index" in low) and (
+            "username" in low or "interface" in low or "ip" in low
+        ):
+            in_table = True
+            continue
+        if SEPARATOR_RE.match(s) or PROMPT_LINE_RE.match(s):
+            continue
+        m_tot = re.match(r"^total\s+(\d+)", low)
+        if m_tot:
+            total_reported = int(m_tot.group(1))
+            if in_table:
+                break
+            continue
+        if low.startswith(("info:", "error:")):
+            continue
+
+        # CID stoi zawsze na początku linii wiersza tabeli + co najmniej kilka kolumn
+        m = re.match(r"^\s{0,6}(\d+)\s+(\S+)", line)
+        if not m:
+            continue
+        tokens = line.split()
+        if not (in_table or ("@" in m.group(2) and len(tokens) >= 4)):
+            continue
+        if len(tokens) < 4:
+            continue
+
+        cid = int(m.group(1))
+        if cid not in seen_cids:
+            seen_cids.add(cid)
+            cids.append(cid)
+
+        for tok in tokens[2:]:
+            if IFACE_TOKEN_RE.match(tok):
+                if tok not in seen_ifaces:
+                    tok2=normalize_huawei_interface(tok)
+                    seen_ifaces.add(tok2)
+                    ifaces.append(tok2)
+                break
+
+    return cids, ifaces, total_reported
+
+
 class AccessUsers(dict):
-    """{user_name: {parametr: wartość}} z 'display access-user ... verbose'."""
+    """{user_name: {parametr: wartość}} z 'display access-user ...'."""
 
     def __init__(self):
         super().__init__()
@@ -102,6 +227,7 @@ class Router:
         self.logger = logger or Logger()
         self._client = None
         self._chan = None
+        self._prompt_name = None
         self._lock = threading.RLock()
         self.kind = "huawei"
         self.group = "default"
@@ -115,8 +241,20 @@ class Router:
         self.terminate_config = None
         self.raw_exclude = set()
 
+        # Tryby pobierania: bulk | cid | interface | telemetry | auto
+        self.fetch_mode = "bulk"
+        self.ssh_fetch_mode = "bulk"
+        self.cid_workers = 2
+        self.cid_batch_size = 5
+        self.cid_batch_timeout = 15.0
+        self.cid_log_every = 500
+        self.cid_source = "pppoe"      # pppoe | summary
+        self.cid_filter_type = "pppoe"
+        self.telemetry_store = None
+
     @classmethod
-    def from_config(cls, name, cfg, logger=None, raw_exclude=()):
+    def from_config(cls, name, cfg, logger=None, raw_exclude=(),
+                    telemetry_store=None, default_fetch_mode="bulk"):
         router = cls(
             name=name,
             host=cfg.get("host"),
@@ -139,9 +277,34 @@ class Router:
         router.radius_nas = str(raw_nas).strip() if raw_nas not in (None, "") else None
         router.terminate_command = cfg.get("terminate_command")
         router.terminate_config = cfg.get("terminate") or (
-            {"command": cfg["terminate_command"]} if cfg.get("terminate_command") else None)
+            {"command": cfg["terminate_command"]} if cfg.get("terminate_command") else None
+        )
         router.raw_exclude = set(raw_exclude or ())
+        router.fetch_mode = str(cfg.get("fetch_mode") or default_fetch_mode or "bulk").lower()
+        router.ssh_fetch_mode = str(cfg.get("ssh_fetch_mode") or (
+            router.fetch_mode if router.fetch_mode in ("cid", "interface", "bulk") else "bulk"
+        )).lower()
+        router.cid_workers = max(1, int(cfg.get("cid_workers", 2)))
+        router.cid_batch_size = max(1, int(cfg.get("cid_batch_size", 5)))
+        router.cid_batch_timeout = float(cfg.get("cid_batch_timeout", 15.0))
+        router.cid_log_every = max(50, int(cfg.get("cid_log_every", 500)))
+        router.cid_source = str(cfg.get("cid_source") or "pppoe").lower()
+        router.cid_filter_type = str(cfg.get("cid_filter_type", "pppoe") or "").lower()
+        router.telemetry_store = telemetry_store
         return router
+
+    def _clone_worker(self):
+        return Router(
+            name=self.name,
+            host=self.host,
+            port=self.port,
+            username=self.username,
+            password=self.password,
+            key_file=self.key_file,
+            timeout=self.timeout,
+            command_timeout=self.command_timeout,
+            logger=self.logger,
+        )
 
     # ------------------------------------------------------------------ połączenie
     def connect(self):
@@ -159,7 +322,9 @@ class Router:
             banner_timeout=self.timeout,
         )
         self._chan = self._client.invoke_shell(width=512, height=1000)
-        self._read_until_prompt(self.timeout)
+        banner = self._read_until_prompt(self.timeout)
+        m = PROMPT_NAME_RE.search(banner or "")
+        self._prompt_name = m.group(1) if m else None
         self.send_command("screen-length 0 temporary")
         self.logger.display("2v", f"connected {self.host}:{self.port}", self.name)
         return self
@@ -177,6 +342,7 @@ class Router:
                 except Exception:
                     pass
             self._chan = self._client = None
+            self._prompt_name = None
 
     def __enter__(self):
         return self.connect()
@@ -196,20 +362,55 @@ class Router:
             self.connect()
 
     # ------------------------------------------------------------------ niski poziom
+    def _prompt_counter_regex(self):
+        if self._prompt_name:
+            return re.compile(r"(?:^|[\r\n])[<\[]" + re.escape(self._prompt_name) + r"[>\]]")
+        return PROMPT_ANY_RE
+
+    def _recv_chunk(self, wait_timeout: float) -> bytes | None:
+        self._chan.settimeout(wait_timeout)
+        try:
+            chunk = self._chan.recv(65535)
+        except socket.timeout:
+            return None
+        if not chunk:
+            raise ConnectionError(f"{self.name}: połączenie SSH zamknięte przez urządzenie")
+        return chunk
+
     def _read_until_prompt(self, timeout):
         buf = ""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self._chan.recv_ready():
-                buf += self._chan.recv(65535).decode("utf-8", "replace")
-                if MORE_RE.search(buf[-100:]):
-                    self._chan.send(" ")
-                    buf = MORE_RE.sub("", buf)
-                if PROMPT_RE.search(buf):
-                    return buf
-            else:
-                time.sleep(0.05)
-        raise TimeoutError(f"{self.name}: brak promptu ({timeout}s)")
+        deadline = time.time() + float(timeout)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError(f"{self.name}: brak promptu ({timeout}s)")
+            chunk = self._recv_chunk(min(0.25, remaining))
+            if chunk is None:
+                continue
+            buf += chunk.decode("utf-8", "replace")
+            if MORE_RE.search(buf[-100:]):
+                self._chan.send(" ")
+                buf = MORE_RE.sub("", buf)
+            if PROMPT_RE.search(buf):
+                return buf
+
+    def _read_until_n_prompts(self, count: int, timeout: float) -> str:
+        buf = ""
+        deadline = time.time() + float(timeout)
+        prompt_rx = self._prompt_counter_regex()
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError(f"{self.name}: brak {count} promptów w {timeout}s")
+            chunk = self._recv_chunk(min(0.25, remaining))
+            if chunk is None:
+                continue
+            buf += chunk.decode("utf-8", "replace")
+            if MORE_RE.search(buf[-100:]):
+                self._chan.send(" ")
+                buf = MORE_RE.sub("", buf)
+            if PROMPT_RE.search(buf) and len(prompt_rx.findall(buf)) >= count:
+                return buf
 
     def send_command(self, command, timeout=None):
         with self._lock:
@@ -217,9 +418,24 @@ class Router:
             self._chan.send(command + "\n")
             return self._read_until_prompt(timeout or self.command_timeout)
 
-    # ------------------------------------------------------------------ parser
+    def send_commands_batch(self, commands: list[str], timeout=None) -> str:
+        if not commands:
+            return ""
+        if len(commands) == 1:
+            return self.send_command(commands[0], timeout=timeout)
+        with self._lock:
+            self._ensure()
+            payload = "\n".join(commands) + "\n"
+            self._chan.send(payload)
+            return self._read_until_n_prompts(
+                len(commands),
+                timeout or self.cid_batch_timeout or self.command_timeout,
+            )
+
+    # ------------------------------------------------------------------ parsery
     @staticmethod
     def parse_access_users(raw) -> AccessUsers:
+        """Parsuje wyjście zarówno z 'verbose' (Basic:), jak i z 'user-id <N>'."""
         sessions = []
         current = None
         owners = None
@@ -227,23 +443,41 @@ class Router:
 
         for line in raw.splitlines():
             line = line.rstrip("\r")
-            if not line.strip() or SEPARATOR_RE.match(line) or PROMPT_LINE_RE.match(line):
+            if not line.strip():
                 continue
+            if PROMPT_LINE_RE.match(line):
+                if current and section is None:
+                    sessions.append(current)
+                    current = None
+                continue
+            if SEPARATOR_RE.match(line):
+                continue
+
             if not line.startswith(" ") and line.rstrip().endswith(":"):
                 section = line.rstrip()[:-1].strip()
                 if section == "Basic":
                     current, owners = {}, {}
                     sessions.append(current)
                 continue
-            if current is None or section is None:
-                continue
+
             kv = split_kv(line)
             if kv and kv[0]:
                 key, value = kv
-                if key in owners and owners[key] != section:
-                    key = f"{section}/{key}"
-                owners[key] = section
+                if key == "User access index" and section is None:
+                    if current:
+                        sessions.append(current)
+                    current, owners = {}, {}
+                elif current is None:
+                    continue
+
+                if section is not None:
+                    if key in owners and owners[key] != section:
+                        key = f"{section}/{key}"
+                    owners[key] = section
                 current[key] = value
+
+        if current and section is None:
+            sessions.append(current)
 
         result = AccessUsers()
         for session in sessions:
@@ -256,18 +490,207 @@ class Router:
                 result[name] = session
         return result
 
-    # ------------------------------------------------------------------ komendy
-    def display_access_users(self, username=None) -> AccessUsers:
-        if username is None:
-            cmd = "display access-user user-type pppoe verbose nop"
+    # ------------------------------------------------------------------ pobieranie kawałkami
+    def _merge_user(self, target: AccessUsers, name: str, params: dict):
+        if self.cid_filter_type:
+            atype = (params.get("User access type") or "").strip().lower()
+            if atype and self.cid_filter_type not in atype:
+                return
+        if name in target:
+            target.duplicates.setdefault(name, []).append(params)
         else:
+            target[name] = params
+
+    def _collect_cids_list(self) -> tuple[list[int], list[str]]:
+        """Zwraca (lista_CID, lista_interfejsów) wyłącznie dla aktywnych sesji."""
+        if self.cid_source != "summary":
+            brief_raw = self.send_command("display access-user user-type pppoe")
+            cids, ifaces, total = parse_pppoe_brief_cids(brief_raw)
+            if cids:
+                self.logger.display(
+                    "2v",
+                    f"brief PPPoE: {len(cids)} CID, {len(ifaces)} interfejsów (Total={total or len(cids)})",
+                    self.name,
+                )
+                return cids, ifaces
+
+        summary_raw = self.send_command("display access-user")
+        cids = parse_cid_table(summary_raw)
+        self.logger.display("2v", f"CID table (summary): {len(cids)} ID", self.name)
+        return cids, []
+
+    def _run_queue_workers(self, commands: list[str], total_label: str) -> AccessUsers:
+        """Wykonuje listę komend na puli 1..N workerów SSH (worker 0 = self)."""
+        combined = AccessUsers()
+        if not commands:
+            return combined
+
+        started = time.time()
+        work_q: queue.Queue[list[str]] = queue.Queue()
+        batch_size = max(1, self.cid_batch_size)
+        for i in range(0, len(commands), batch_size):
+            work_q.put(commands[i:i + batch_size])
+
+        lock = threading.Lock()
+        done_cmds = 0
+        next_log = self.cid_log_every
+        active_workers = 0
+        errors: list[str] = []
+
+        def run_with_conn(worker_id: int, conn: Router):
+            nonlocal done_cmds, next_log, active_workers
+            local_batch = batch_size
+            try:
+                while True:
+                    try:
+                        batch = work_q.get_nowait()
+                    except queue.Empty:
+                        break
+
+                    raw_chunks = []
+                    if local_batch > 1 and len(batch) > 1:
+                        try:
+                            raw_chunks.append(
+                                conn.send_commands_batch(batch, timeout=self.cid_batch_timeout)
+                            )
+                        except Exception as exc:
+                            self.logger.display(
+                                "e3",
+                                f"worker#{worker_id} batch={len(batch)} fallback->1 ({exc})",
+                                self.name,
+                            )
+                            local_batch = 1
+                            try:
+                                conn.close()
+                                conn.connect()
+                            except Exception as rec_exc:
+                                errors.append(f"worker#{worker_id} reconnect: {rec_exc}")
+                                break
+                            for cmd in batch:
+                                raw_chunks.append(conn.send_command(cmd))
+                    else:
+                        for cmd in batch:
+                            raw_chunks.append(conn.send_command(cmd))
+
+                    parsed_list = [self.parse_access_users(chunk) for chunk in raw_chunks]
+                    with lock:
+                        for parsed in parsed_list:
+                            for name, params in parsed.items():
+                                self._merge_user(combined, name, params)
+                            for name, dups in parsed.duplicates.items():
+                                for params in dups:
+                                    self._merge_user(combined, name, params)
+                        done_cmds += len(batch)
+                        if done_cmds >= next_log or done_cmds >= len(commands):
+                            elapsed = max(0.1, time.time() - started)
+                            rate = done_cmds / elapsed
+                            self.logger.display(
+                                "2v",
+                                f"{total_label}: {done_cmds}/{len(commands)} "
+                                f"({done_cmds * 100 // len(commands)}%) | "
+                                f"pppoe={len(combined)} | {rate:.1f} cmd/s ({elapsed:.1f}s)",
+                                self.name,
+                            )
+                            next_log += self.cid_log_every
+            except Exception as exc:
+                with lock:
+                    errors.append(f"worker#{worker_id}: {exc}")
+
+        def extra_worker(worker_id: int):
+            nonlocal active_workers
+            conn = self._clone_worker()
+            try:
+                conn.connect()
+            except Exception as exc:
+                self.logger.display(
+                    "e1",
+                    f"worker#{worker_id} brak połączenia (limit VTY na routerze?): {exc}",
+                    self.name,
+                )
+                return
+            with lock:
+                active_workers += 1
+            try:
+                run_with_conn(worker_id, conn)
+            finally:
+                conn.close()
+
+        self._ensure()
+        active_workers = 1
+        threads: list[threading.Thread] = []
+        extra_count = min(self.cid_workers - 1, max(0, work_q.qsize() - 1))
+        for wid in range(1, extra_count + 1):
+            th = threading.Thread(
+                target=extra_worker, args=(wid,), name=f"{self.name}-w{wid}", daemon=True
+            )
+            th.start()
+            threads.append(th)
+            time.sleep(0.15)  # nie zalewa TACACS/AAA jednocześnie
+
+        run_with_conn(0, self)
+        for th in threads:
+            th.join()
+
+        if len(combined) == 0 and errors:
+            raise RuntimeError("; ".join(errors))
+        return combined
+
+    def _fetch_cids_chunked(self) -> AccessUsers:
+        cids, _ifaces = self._collect_cids_list()
+        if not cids:
+            return AccessUsers()
+        cmds = [f"display access-user user-id {cid}" for cid in cids]
+        return self._run_queue_workers(cmds, total_label="CID")
+
+    def _fetch_interfaces_chunked(self) -> AccessUsers:
+        cids, ifaces = self._collect_cids_list()
+        if not ifaces:
+            self.logger.display("e3", "brak listy interfejsów -> przełączam na CID", self.name)
+            if not cids:
+                return AccessUsers()
+            return self._run_queue_workers(
+                [f"display access-user user-id {cid}" for cid in cids],
+                total_label="CID",
+            )
+        cmds = [f"display access-user interface {ifc} user-type pppoe verbose nop" for ifc in ifaces]
+        cmds=list(set(cmds))
+        #print(cmds)
+        return self._run_queue_workers(cmds, total_label="IFACE")
+
+    def display_access_users(self, username=None) -> AccessUsers:
+        """Pobiera użytkowników PPPoE wg fetch_mode (bulk | cid | interface | telemetry | auto)."""
+        mode = self.fetch_mode
+
+        if mode in ("telemetry", "auto") and self.telemetry_store is not None:
+            users, fresh = self.telemetry_store.get_access_users(self.name, username=username)
+            if fresh and (len(users) > 0 or username is not None):
+                self.logger.display("2v", f"telemetria gRPC: {len(users)} sesji", self.name)
+                return users
+            if mode == "telemetry":
+                self.logger.display("e1", "brak świeżej telemetrii gRPC (brak fallbacku)", self.name)
+                return users
+            self.logger.display(
+                "2v",
+                f"telemetria nieświeża/pusta -> fallback SSH ({self.ssh_fetch_mode})",
+                self.name,
+            )
+            mode = self.ssh_fetch_mode
+
+        if username is not None:
             if not SAFE_USERNAME_RE.match(username):
                 raise ValueError(f"Niedozwolone znaki w nazwie użytkownika: {username!r}")
             cmd = f"display access-user user-type pppoe username {username} verbose nop"
+            return self.parse_access_users(self.send_command(cmd))
+
+        if mode == "cid":
+            return self._fetch_cids_chunked()
+        if mode == "interface":
+            return self._fetch_interfaces_chunked()
+
+        cmd = "display access-user user-type pppoe verbose nop"
         return self.parse_access_users(self.send_command(cmd))
 
     def to_pppoe_clients(self, users, client_cls=ClientPPPoE, ip6_network=None) -> dict:
-        """AccessUsers -> {pppoe_ip: client_cls}; każdy klient dostaje session_id i raw."""
         ip6_network = ip6_network or _default_ip6_network
 
         sessions = []
@@ -344,7 +767,6 @@ class Router:
     }
 
     def cut_access_user(self, username, terminate=None):
-        """Huawei: <HUA> -> system-view -> aaa -> cut access-user username X all -> return."""
         if not SAFE_USERNAME_RE.match(str(username)):
             raise ValueError(f"Niedozwolone znaki w nazwie użytkownika: {username!r}")
         cfg = terminate or self.terminate_config or self.TERMINATE_DEFAULT
@@ -382,7 +804,6 @@ class Router:
         return result
 
     def due(self, now=None):
-        """Czy odpytywac router (monitor moze miec dluzszy poll_interval)."""
         if self.poll_interval <= 0:
             return True
         now = time.time() if now is None else float(now)
@@ -394,7 +815,7 @@ class Router:
         except Exception:
             alive = False
         return {"name": self.name, "host": self.host, "port": self.port,
-                "radius_nas": self.radius_nas,
+                "radius_nas": self.radius_nas, "fetch_mode": self.fetch_mode,
                 "kind": self.kind, "group": self.group, "mode": self.mode,
                 "enforce": self.mode != "monitor", "alive": alive,
                 "last_ok": self.last_ok, "last_error": self.last_error}
@@ -442,14 +863,15 @@ class Router:
 
 
 class RouterPool:
-    """Pula routerow: huawei (SSH) + soft accel-ppp (telnet), grupy i tryby."""
+    """Pula routerow: huawei (SSH / telemetry) + soft accel-ppp (telnet)."""
 
-    def __init__(self, config: dict, logger=None):
+    def __init__(self, config: dict, logger=None, telemetry_store=None):
         self.logger = logger or Logger()
         self.routers = []
         self._last = {}
         cfg = config or {}
         raw_exclude = ((cfg.get("pppoe") or {}).get("raw_exclude") or [])
+        default_fetch = ((cfg.get("pppoe") or {}).get("fetch_mode") or "bulk")
 
         for name, entry in (cfg.get("router") or {}).items():
             entry = dict(entry or {})
@@ -459,7 +881,11 @@ class RouterPool:
                                  (cfg.get("accel") or {}).get("mode") or "monitor")
                 self.routers.append(AccelRouter(name, entry, self.logger))
                 continue
-            router = Router.from_config(name, entry, self.logger, raw_exclude)
+            router = Router.from_config(
+                name, entry, self.logger, raw_exclude,
+                telemetry_store=telemetry_store,
+                default_fetch_mode=default_fetch,
+            )
             router.kind = "huawei"
             router.group = str(entry.get("group") or "default").lower()
             router.mode = str(entry.get("mode") or "enforce").lower()
@@ -539,10 +965,6 @@ class RouterPool:
                 cached = self._last.get(router.name) or {}
                 clients.update(cached)
                 skipped.append(router.name)
-                self.logger.display("2v", "odpytywanie pominięte (interwał %ss), "
-                                          "sesje z cache: %s"
-                                    % (getattr(router, "poll_interval", 0),
-                                       len(cached)), router.name)
                 continue
             try:
                 part = router.read_clients(client_cls, ip6_network)
@@ -554,9 +976,10 @@ class RouterPool:
                     client.src = getattr(router, "kind", "huawei")
                 self._last[router.name] = part
                 clients.update(part)
-                self.logger.display("2v", "%s sesji PPPoE [%s/%s]"
+                self.logger.display("2v", "%s sesji PPPoE [%s/%s/%s]"
                                     % (len(part), getattr(router, "group", "-"),
-                                       getattr(router, "mode", "-")), router.name)
+                                       getattr(router, "mode", "-"),
+                                       getattr(router, "fetch_mode", "-")), router.name)
             except Exception as exc:
                 failed.append(router.name)
                 router.last_error = str(exc)
@@ -591,6 +1014,7 @@ class RouterPool:
                 "host": info.get("host", getattr(router, "host", "")),
                 "port": info.get("port", getattr(router, "port", "")),
                 "radius_nas": info.get("radius_nas", getattr(router, "radius_nas", None)),
+                "fetch_mode": info.get("fetch_mode", getattr(router, "fetch_mode", "bulk")),
                 "kind": info.get("kind", getattr(router, "kind", "huawei")),
                 "group": info.get("group", getattr(router, "group", "default")),
                 "mode": info.get("mode", getattr(router, "mode", "enforce")),
