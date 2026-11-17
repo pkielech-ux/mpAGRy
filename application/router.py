@@ -217,6 +217,7 @@ class Router:
     def __init__(self, name, host, port=22, username=None, password=None,
                  key_file=None, timeout=30, command_timeout=300, logger=None):
         self.name = name
+        self.app_config = {}
         self.host = host
         self.port = int(port or 22)
         self.username = username
@@ -378,21 +379,8 @@ class Router:
         return chunk
 
     def _read_until_prompt(self, timeout):
-        buf = ""
-        deadline = time.time() + float(timeout)
-        while True:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise TimeoutError(f"{self.name}: brak promptu ({timeout}s)")
-            chunk = self._recv_chunk(min(0.25, remaining))
-            if chunk is None:
-                continue
-            buf += chunk.decode("utf-8", "replace")
-            if MORE_RE.search(buf[-100:]):
-                self._chan.send(" ")
-                buf = MORE_RE.sub("", buf)
-            if PROMPT_RE.search(buf):
-                return buf
+        from .huawei_access import read_until_prompt
+        return read_until_prompt(self._chan, timeout, self.logger, self.name)
 
     def _read_until_n_prompts(self, count: int, timeout: float) -> str:
         buf = ""
@@ -753,10 +741,9 @@ class Router:
         return clients
 
     def read_clients(self, client_cls=ClientPPPoE, ip6_network=None) -> dict:
-        users = self.display_access_users()
-        clients = self.to_pppoe_clients(users, client_cls, ip6_network)
+        from .huawei_access import collect_for_router
+        clients = collect_for_router(self, None, client_cls, ip6_network)
         self.last_ok = time.time()
-        self.last_poll = time.time()
         self.last_error = None
         return clients
 
@@ -886,6 +873,7 @@ class RouterPool:
                 telemetry_store=telemetry_store,
                 default_fetch_mode=default_fetch,
             )
+            router.app_config = cfg
             router.kind = "huawei"
             router.group = str(entry.get("group") or "default").lower()
             router.mode = str(entry.get("mode") or "enforce").lower()
