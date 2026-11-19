@@ -137,6 +137,84 @@ def normalize_mac(value):
     digits = re.sub(r"[^0-9a-f]", "", text)
     return digits if len(digits) == 12 else text
 
+# ------------------------------------------------------------------ IPv6 prefix
+IPV6_HOST_LENGTHS = frozenset({48, 52, 56, 60, 64})
+IPV6_DEFAULT_LENGTH = 64
+
+# licznik „naprawionych” prefiksow - logowany raz na cykl (bez spamowania)
+IPV6_FIXES = {"nd": 0, "pd": 0, "samples": []}
+
+
+def _prefix_length(value):
+    """'.../64' -> 64 ; None gdy brak lub niepoprawne."""
+    text = str(value or "").strip()
+    if "/" not in text:
+        return None
+    try:
+        length = int(text.rsplit("/", 1)[-1])
+    except ValueError:
+        return None
+    return length if 0 <= length <= 128 else None
+
+
+def sanitize_ipv6_prefix(value, fallback=None,
+                         default_length=IPV6_DEFAULT_LENGTH):
+    """Naprawia prefiks IPv6 odebrany z NE8000.
+
+    Kontekst: przy leasingu 'Released' router po gNMI podaje '<addr>/0'
+    (przez SSH poprawny '/64'). UWAGA: ip_network('<addr>/0', strict=False)
+    ZERUJE adres (zwraca '::'), dlatego dlugosc wycinamy i podmieniamy
+    osobno - sam adres zostaje nietkniety.
+
+    Kolejnosc ustalania dlugosci:
+      1) dlugosc z wartosci, jesli w IPV6_HOST_LENGTHS,
+      2) dlugosc z fallback (np. ND dla PD - zwykle ta sama),
+      3) default_length (64).
+
+    Zwraca prefiks jako string albo None (wartosc bezuzyteczna).
+    """
+    if value in (None, ""):
+        return None
+    text = str(value).strip().lower()
+    if text in ("-", "::", "::/0", "none", "n/a", "0"):
+        return None
+
+    address_part = text.split("/", 1)[0].strip()
+    try:
+        address = ipaddress.IPv6Address(address_part)
+    except ValueError:
+        return None
+
+    length = _prefix_length(text)
+    if length not in IPV6_HOST_LENGTHS:
+        fallback_length = _prefix_length(fallback)
+        if fallback_length in IPV6_HOST_LENGTHS:
+            length = fallback_length
+        else:
+            length = int(default_length or IPV6_DEFAULT_LENGTH)
+
+    try:
+        return str(ipaddress.ip_network("%s/%d" % (address, length),
+                                        strict=False))
+    except ValueError:
+        return None
+
+
+def _note_ipv6_fix(kind, raw, fixed):
+    IPV6_FIXES[kind] = IPV6_FIXES.get(kind, 0) + 1
+    if len(IPV6_FIXES["samples"]) < 5:
+        IPV6_FIXES["samples"].append("%s: %r -> %r" % (kind, raw, fixed))
+
+
+def ipv6_fixes(reset=True):
+    """{nd, pd, samples} - wywolaj raz na cykl, zeby zalogowac count."""
+    data = {"nd": IPV6_FIXES.get("nd", 0), "pd": IPV6_FIXES.get("pd", 0),
+            "samples": list(IPV6_FIXES.get("samples") or [])}
+    if reset:
+        IPV6_FIXES["nd"] = 0
+        IPV6_FIXES["pd"] = 0
+        IPV6_FIXES["samples"].clear()
+    return data
 
 def normalize_interface(name):
     text = str(name or "").strip()
@@ -402,10 +480,25 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
             except Exception:
                 pass
 
-    ip6 = _clean(params.get("User IPv6 NDRA Prefix"))
-    ip6_dp = _clean(params.get("User IPv6 PD Prefix"))
-    tmp.pppoe_ip6 = ip6_network(ip6.lower()) if ip6 else None
-    tmp.pppoe_ip6_dp = ip6_network(ip6_dp.lower()) if ip6_dp else None
+    ip6_raw = _clean(params.get("User IPv6 NDRA Prefix"))
+    ip6_dp_raw = _clean(params.get("User IPv6 PD Prefix"))
+
+    ip6 = sanitize_ipv6_prefix(ip6_raw)
+    ip6_dp = sanitize_ipv6_prefix(ip6_dp_raw, fallback=ip6)
+
+    # zaloguj tylko realne naprawy (a nie kazde przeliczenie)
+    if ip6_raw and ip6 != str(ipaddress.ip_network(ip6_raw, strict=False)):
+        _note_ipv6_fix("nd", ip6_raw, ip6)
+    if ip6_dp_raw and ip6_dp != str(ipaddress.ip_network(ip6_dp_raw, strict=False)):
+        _note_ipv6_fix("pd", ip6_dp_raw, ip6_dp)
+
+    # jak dotad: PD ma sens tylko razem z ND
+    if ip6:
+        tmp.pppoe_ip6 = ip6
+        tmp.pppoe_ip6_dp = ip6_dp if ip6_dp else None
+    else:
+        tmp.pppoe_ip6 = None
+        tmp.pppoe_ip6_dp = None
 
     tmp.mac = normalize_mac(params.get("Calling-station-id")
                             or params.get("User MAC") or "")
@@ -451,7 +544,8 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
 
 
 def build_clients(sessions, client_cls=ClientPPPoE, ip6_network=None,
-                  router_name=None, src="huawei", raw_exclude=()):
+                  router_name=None, src="huawei", raw_exclude=(),
+                  logger=None):
     ip6_network = ip6_network or _default_ip6_network
     raw_exclude = set(raw_exclude or ())
     clients, scores = {}, {}
@@ -475,8 +569,15 @@ def build_clients(sessions, client_cls=ClientPPPoE, ip6_network=None,
         scores[ip] = score
         clients[ip] = _client_from_params(params, ip, client_cls, ip6_network,
                                           router_name, src, raw_exclude)
+    fixes = ipv6_fixes()
+    if (fixes["nd"] or fixes["pd"]) and logger is not None:
+        logger.display(
+            "e3",
+            "%s: naprawiono prefiks IPv6 (ND=%d, PD=%d) %s"
+            % (router_name or "access", fixes["nd"], fixes["pd"],
+               "; ".join(fixes["samples"][:2])),
+            router_name)
     return clients
-
 
 # ------------------------------------------------------------------ collector
 class AccessCollector:

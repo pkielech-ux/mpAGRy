@@ -667,7 +667,26 @@ class GnmiRouter(threading.Thread):
                     with_flow=bool(self.cfg.get("columns_flow", True)),
                 )
                 params_list = [to_params(node) for node in nodes]
-                params_list = [p for p in params_list if p.get("User name")]
+
+                from .huawei_access import build_clients, sanitize_ipv6_prefix
+
+                fixed = 0
+                for params in params_list:
+                    nd = params.get("User IPv6 NDRA Prefix")
+                    pd = params.get("User IPv6 PD Prefix")
+                    nd_fix = sanitize_ipv6_prefix(nd)
+                    pd_fix = sanitize_ipv6_prefix(pd, fallback=nd_fix)
+                    if nd_fix != nd:
+                        params["User IPv6 NDRA Prefix"] = nd_fix
+                        fixed += 1
+                    if pd_fix != pd:
+                        params["User IPv6 PD Prefix"] = pd_fix
+                        fixed += 1
+                if fixed:
+                    self.log("e3", "prefiksy IPv6: naprawiono %d pol "
+                                   "(leasing 'Released' -> gNMI podaje /0)"
+                             % fixed)
+               # params_list = [p for p in params_list if p.get("User name")]
                 self.store.ingest_params(self.router, params_list,
                                          source="gnmi-columns")
                 self.notifications += 1

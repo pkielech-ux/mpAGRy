@@ -112,6 +112,8 @@ class Comparator:
     def __init__(self, config: dict, logger=None):
         self.config = config or {}
         self.logger = logger or Logger()
+        self._ipv6_unknown = 0
+
         cfg = (config or {}).get("pppoe", {}) or {}
 
         self.reconnect_on = set(
@@ -155,9 +157,13 @@ class Comparator:
         if not value:
             return None
         try:
-            return str(ipaddress.ip_network(str(value).lower(), strict=False))
+            net = ipaddress.ip_network(str(value).lower(), strict=False)
         except ValueError:
             return str(value).lower()
+        # '/0' = dane smieciowe (NE8000 'Released'); '::/0' zeruje adres
+        if net.prefixlen == 0:
+            return None
+        return str(net)
 
     @staticmethod
     def _norm4(value):
@@ -303,6 +309,14 @@ class Comparator:
         for ip in sorted(common):
             self._compare_pair(ip, actual[ip], desired[ip], diff)
 
+        if self._ipv6_unknown:
+            self.logger.display(
+                "2v", "IPv6: pomijam porownanie dla %d sesji "
+                      "(brak wartosci po jednej stronie)"
+                      % self._ipv6_unknown, "COMPARE")
+            self._ipv6_unknown = 0
+
+
         for old_ip, old_client, new_client in paired:
             self._compare_pair(old_ip, old_client, new_client, diff)
 
@@ -378,6 +392,13 @@ class Comparator:
     def _compare_pair(self, ip, old, new, diff: Diff):
         left = self._comparable(old)
         right = self._comparable(new)
+        # Brak/nieznana wartosc po ktorejkolwiek stronie = "nie wiem",
+        # a nie "zmiana". Inaczej jeden smieciowy odczyt rozlacza sesje.
+        for field in ("pppoe_ip6", "pppoe_ip6_dp"):
+            if left.get(field) is None or right.get(field) is None:
+                left.pop(field, None)
+                right.pop(field, None)
+                self._ipv6_unknown += 1
 
         # Nie wolno generować CoA z powodu braku prędkości po jednej stronie.
         if left["band"] is None or right["band"] is None:
