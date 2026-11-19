@@ -25,10 +25,7 @@ SAFE_USERNAME_RE = re.compile(r"^[\w.@\-+]+$")
 SUFFIX_RE = re.compile(r"\(.*?\)\s*$")
 COUNTER_RE = re.compile(r"\((\d+),(\d+)\)")
 DIGITS_RE = re.compile(r"^\d+")
-IFACE_TOKEN_RE = re.compile(
-    r"^(?:VE|Virtual-Ethernet|Eth-Trunk|GE|GigabitEthernet|XGigabitEthernet|100GE|400GE|50GE|25GE|10GE)\S+",
-    re.I,
-)
+
 
 
 IFACE_EXPAND_RULES = (
@@ -650,18 +647,31 @@ class Router:
         mode = self.fetch_mode
 
         if mode in ("telemetry", "auto") and self.telemetry_store is not None:
-            users, fresh = self.telemetry_store.get_access_users(self.name, username=username)
-            if fresh and (len(users) > 0 or username is not None):
-                self.logger.display("2v", f"telemetria gRPC: {len(users)} sesji", self.name)
-                return users
+            age = self.telemetry_store.age(self.name)
+            params = self.telemetry_store.param_list(self.name)
+            if params and age is not None:
+                result = AccessUsers()
+                for item in params:
+                    name = (item.get("User name") or "").strip().lower()
+                    if not name:
+                        continue
+                    if username and username.strip().lower() != name:
+                        continue
+                    if name in result:
+                        result.duplicates.setdefault(name, []).append(item)
+                    else:
+                        result[name] = item
+                self.logger.display(
+                    "2v", f"telemetria gNMI: {len(result)} sesji (wiek {age}s)",
+                    self.name)
+                return result
             if mode == "telemetry":
-                self.logger.display("e1", "brak świeżej telemetrii gRPC (brak fallbacku)", self.name)
-                return users
+                self.logger.display(
+                    "e1", "brak świeżej telemetrii gNMI (bez fallbacku)", self.name)
+                return AccessUsers()
             self.logger.display(
-                "2v",
-                f"telemetria nieświeża/pusta -> fallback SSH ({self.ssh_fetch_mode})",
-                self.name,
-            )
+                "2v", f"telemetria nieświeża -> fallback SSH ({self.ssh_fetch_mode})",
+                self.name)
             mode = self.ssh_fetch_mode
 
         if username is not None:
@@ -874,6 +884,7 @@ class RouterPool:
                 default_fetch_mode=default_fetch,
             )
             router.app_config = cfg
+            router.telemetry_store = getattr(self, "telemetry_store", None)
             router.kind = "huawei"
             router.group = str(entry.get("group") or "default").lower()
             router.mode = str(entry.get("mode") or "enforce").lower()

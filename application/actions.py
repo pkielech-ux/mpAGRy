@@ -63,23 +63,24 @@ class ActionExecutor:
 
     @staticmethod
     def _session_id(session, action=None):
-        """Zwraca Acct-Session-Id najpierw z obiektu Action / cache sesji / raw."""
+        """Acct-Session-Id: action.session_id -> cache -> raw → None."""
         if action is not None:
-            direct = getattr(action, "session_id", None)
-            if direct:
-                return str(direct).strip()
-        if isinstance(session, dict) and session:
-            for key in ("session_id", "acct_session_id", "Acct-Session-Id"):
-                value = session.get(key)
+            sid = getattr(action, "session_id", None)
+            if sid:
+                return str(sid).strip()
+        if not isinstance(session, dict):
+            return None
+        for key in ("session_id", "acct_session_id", "acctsessionid"):
+            value = session.get(key)
+            if value:
+                return str(value).strip()
+        raw = session.get("raw") or {}
+        if isinstance(raw, dict):
+            for key in ("_session_id", "Accounting session ID", "acct-session-id"):
+                value = raw.get(key)
                 if value:
                     return str(value).strip()
-            raw = session.get("raw")
-            if isinstance(raw, dict) and raw:
-                sid = extract_session_id(raw)
-                if sid:
-                    return sid
         return None
-
     # ------------------------------------------------------------------ cooldown
     def _cooldown_key(self, action):
         return "cooldown:%s:%s" % (action.kind, action.ip)

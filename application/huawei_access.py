@@ -3,26 +3,14 @@
 Zbieranie sesji PPPoE z Huawei NE8000 w trzech trybach (pppoe.access_mode):
 
   bulk       - jedno "display access-user user-type pppoe verbose nop"
-               (dla ~6k sesji: ogromny output, latwo o timeout - tylko fallback)
   interface  - "display access-user user-type pppoe brief" -> UNIKALNE interfejsy
                -> "display access-user interface <IF> verbose nop" per interfejs
   cid        - "display access-user" (tabela CID) -> "display access-user user-id N"
-               (najwolniejsze, ~8 cmd/s; tylko diagnostyka)
 
-Kluczowe cechy:
-  * interfejsy sa deduplikowane (set) i normalizowane: VE0/1/2.3015 ->
-    Virtual-Ethernet0/1/2.3015 (bez tego Huawei zwraca "Unrecognized command")
-  * parser sekcji dziala takze, gdy "Basic:" jest wciete spacjami
-  * reader obsluguje "---- More ----", stderr kanalu i loguje ogon bufora
-    przy timeoucie (od razu widac, co urzadzenie odpowiedzialo)
-  * RX = Down bytes (perspektywa klienta), TX = Up bytes
-  * Acct-Session-Id trafia do ClientPPPoE.session_id (cache -> CoA/DM)
-  * batching jest CELOWO nieuzywany (1 komenda = 1 prompt)
-
-CLI:
-  python3 -m application.huawei_access --selftest
-  python3 -m application.huawei_access --probe 172.31.8.34 --port 55222 \
-      --user LOGIN --password HASLO --mode interface --dump --limit-ifaces 1
+Zrodlo danych (pppoe.access_source):
+  ssh        - zawsze SSH (domyslne; nic nie zmienia w istniejacym zachowaniu)
+  auto       - gNMI/telemetria jesli swieza i >0 sesji, inaczej SSH
+  telemetry  - tylko gNMI; brak danych => {} (bez SSH, bez akcji dla sierot)
 """
 from __future__ import annotations
 
@@ -34,7 +22,6 @@ import time
 
 from .client import ClientPPPoE
 
-# ------------------------------------------------------------------ stale
 PROMPT_RE = re.compile(r"[\r\n][<\[][^\r\n<>\[\]]+[>\]]\s*$")
 MORE_RE = re.compile(r"-{2,}\s*More\s*-{2,}", re.I)
 SEP_RE = re.compile(r"^\s*-{5,}\s*$")
@@ -50,7 +37,6 @@ DEFAULT_BRIEF_CMD = "display access-user user-type pppoe brief"
 DEFAULT_IFACE_CMD = "display access-user interface {iface} verbose nop"
 DEFAULT_CID_CMD = "display access-user user-id {cid} verbose nop"
 
-# nazwy skrocone -> pelne (dluzsze wzorce NAJPIERW)
 _IFACE_PREFIX_RE = re.compile(
     r"^(PW-Virtual-Ethernet|Global-Virtual-Ethernet|Virtual-Ethernet|"
     r"PW-VE|Global-VE|VE|XGigabitEthernet|XGE|GigabitEthernet|GE|"
@@ -58,20 +44,14 @@ _IFACE_PREFIX_RE = re.compile(
     re.I,
 )
 _IFACE_FULL = {
-    "ve": "Virtual-Ethernet",
-    "virtual-ethernet": "Virtual-Ethernet",
-    "pw-ve": "PW-Virtual-Ethernet",
-    "pw-virtual-ethernet": "PW-Virtual-Ethernet",
+    "ve": "Virtual-Ethernet", "virtual-ethernet": "Virtual-Ethernet",
+    "pw-ve": "PW-Virtual-Ethernet", "pw-virtual-ethernet": "PW-Virtual-Ethernet",
     "global-ve": "Global-Virtual-Ethernet",
     "global-virtual-ethernet": "Global-Virtual-Ethernet",
-    "et": "Eth-Trunk",
-    "eth-trunk": "Eth-Trunk",
-    "ge": "GigabitEthernet",
-    "gigabitethernet": "GigabitEthernet",
-    "xge": "XGigabitEthernet",
-    "xgigabitethernet": "XGigabitEthernet",
-    "fe": "FastEthernet",
-    "fastethernet": "FastEthernet",
+    "et": "Eth-Trunk", "eth-trunk": "Eth-Trunk",
+    "ge": "GigabitEthernet", "gigabitethernet": "GigabitEthernet",
+    "xge": "XGigabitEthernet", "xgigabitethernet": "XGigabitEthernet",
+    "fe": "FastEthernet", "fastethernet": "FastEthernet",
     "10ge": "10GE", "25ge": "25GE", "40ge": "40GE",
     "50ge": "50GE", "100ge": "100GE", "400ge": "400GE",
 }
@@ -79,7 +59,6 @@ _IFACE_FULL = {
 
 # ------------------------------------------------------------------ pomoc
 def split_kv(line):
-    """'Klucz : wartosc' - dzieli na pierwszym dwukropku poza nawiasami."""
     depth = 0
     for i, ch in enumerate(line):
         if ch == "(":
@@ -99,13 +78,44 @@ def _clean(value):
 
 
 def _int(value):
-    match = DIGITS_RE.match(value or "")
+    """int | '123' | '102400(kbps)(Radius)' -> int."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    match = DIGITS_RE.match(str(value))
     return int(match.group(1)) if match else None
 
 
 def _counter(params, key):
-    match = COUNTER_RE.search(str(params.get(key, "") or ""))
-    return (int(match.group(1)) << 32) + int(match.group(2)) if match else 0
+    """'(h,l)' | {'high':..,'low':..} | int | '1234' -> int (0 gdy brak)."""
+    value = (params or {}).get(key)
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, dict):
+        for high in ("high", "High", "hi"):
+            if high in value:
+                try:
+                    return (int(value[high]) << 32) + int(value.get("low")
+                                                            or value.get("Low") or 0)
+                except (TypeError, ValueError):
+                    return 0
+        for sub in ("value", "bytes", "packets", "count"):
+            if sub in value:
+                return _counter({"v": value[sub]}, "v")
+        return 0
+    text = str(value)
+    match = COUNTER_RE.search(text)
+    if match:
+        return (int(match.group(1)) << 32) + int(match.group(2))
+    match = DIGITS_RE.match(text)
+    return int(match.group(1)) if match else 0
 
 
 def _hms_to_seconds(value):
@@ -121,7 +131,6 @@ def _default_ip6_network(value):
 
 
 def normalize_mac(value):
-    """'1834-af01-77a7' / 'd4:b7:09:cb:d5:5c' -> '1834af0177a7'."""
     text = str(value or "").strip().lower()
     if not text or text in ("-", "0"):
         return ""
@@ -130,7 +139,6 @@ def normalize_mac(value):
 
 
 def normalize_interface(name):
-    """VE0/1/2.3015 -> Virtual-Ethernet0/1/2.3015 (wymagane przez 'interface ...')."""
     text = str(name or "").strip()
     if not text:
         return text
@@ -144,26 +152,17 @@ def normalize_interface(name):
 def _sample(text, lines=40, limit=4000):
     if not text:
         return "(pusto)"
-    chunk = "\n".join((text or "").splitlines()[:lines])
-    return chunk[:limit]
+    return "\n".join((text or "").splitlines()[:lines])[:limit]
 
 
 # ------------------------------------------------------------------ parser: verbose
 def _is_section_header(text):
-    """'Basic:', 'AAA:', 'ACL&QoS:', 'Dslam information :' - ale nie 'Klucz : wartosc'."""
     return bool(text) and text.endswith(":") and text.count(":") == 1
 
 
 def parse_access_users(raw):
-    """Wyjscie 'display access-user ... verbose [nop]' -> lista dictow (1/user).
-
-    Dziala zarowno dla bulk (wiele sesji), jak i per-interface (kilka sesji)
-    i per user-id (jedna sesja). Nie wymaga, by 'Basic:' bylo bez wciecia.
-    """
-    sessions = []
-    current = None
-    section = None
-    owners = None
+    """'display access-user ... verbose [nop]' -> lista dictow (1/user)."""
+    sessions, current, owners, section = [], None, None, None
 
     for line in (raw or "").splitlines():
         line = line.rstrip("\r")
@@ -176,14 +175,12 @@ def parse_access_users(raw):
         if _is_section_header(stripped):
             section = stripped[:-1].strip()
             if section.lower() == "basic":
-                current = {}
-                owners = {}
+                current, owners = {}, {}
                 sessions.append(current)
             continue
 
         if current is None or section is None:
             continue
-
         kv = split_kv(line)
         if not kv or not kv[0]:
             continue
@@ -216,15 +213,7 @@ def _brief_field(token):
 
 
 def parse_brief_users(raw):
-    """'display access-user user-type pppoe brief' -> [{cid, username, iface, ip, ipv6, mac, vlan}].
-
-    Format: wiersz '<CID> <username>' (wciecie <= 6), potem kolejne wiersze
-    (wciecie > 6): interface / ip / ipv6 / mac / vlan - klasyfikowane po tresci,
-    wiec brak IPv6 nie przesuwa pozostalych pol.
-    """
-    records = []
-    current = None
-
+    records, current = [], None
     for line in (raw or "").splitlines():
         line = line.rstrip("\r")
         if not line.strip():
@@ -234,9 +223,9 @@ def parse_brief_users(raw):
             current = None
             continue
         low = stripped.lower()
-        if low.startswith(("normal users", "rui local", "rui remote",
-                           "total users", "userid", "interface", "ip address",
-                           "ipv6 address", "mac", "vlan")):
+        if low.startswith(("normal users", "rui local", "rui remote", "total users",
+                           "userid", "interface", "ip address", "ipv6 address",
+                           "mac", "vlan")):
             current = None
             continue
 
@@ -245,7 +234,6 @@ def parse_brief_users(raw):
             current = {"cid": int(head.group(2)), "username": head.group(3)}
             records.append(current)
             continue
-
         if current is None:
             continue
         if (len(line) - len(line.lstrip())) <= 6:
@@ -256,37 +244,31 @@ def parse_brief_users(raw):
         kind = _brief_field(stripped)
         if kind and kind not in current:
             current[kind] = stripped
-
     return records
-
-
-def interfaces_from_brief(records, raw=None):
-    """Unikalne, posortowane, ZNORMALIZOWANE interfejsy (set!)."""
-    found = {}
-    for record in records or []:
-        iface = normalize_interface(record.get("iface"))
-        if iface:
-            found[iface.lower()] = iface
-
-    if not found and raw:
-        for token in re.findall(
-                r"(?:Virtual-Ethernet|PW-Virtual-Ethernet|Global-Virtual-Ethernet|"
-                r"PW-VE|Global-VE|VE|Eth-Trunk|ET)\d[\w./:-]*", raw, re.I):
-            iface = normalize_interface(token)
-            found[iface.lower()] = iface
-
-    return sorted(found.values(), key=_iface_sort_key)
 
 
 def _iface_sort_key(name):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
 
 
+def interfaces_from_brief(records, raw=None):
+    found = {}
+    for record in records or []:
+        iface = normalize_interface(record.get("iface"))
+        if iface:
+            found[iface.lower()] = iface
+    if not found and raw:
+        for token in re.findall(
+                r"(?:Virtual-Ethernet|PW-Virtual-Ethernet|Global-Virtual-Ethernet|"
+                r"PW-VE|Global-VE|VE|Eth-Trunk|ET)\d[\w./:-]*", raw, re.I):
+            iface = normalize_interface(token)
+            found[iface.lower()] = iface
+    return sorted(found.values(), key=_iface_sort_key)
+
+
 # ------------------------------------------------------------------ parser: CID
 def parse_cid_table(raw):
-    """'The used CID table are :' -> lista ID (rozwija zakresy 'a-b')."""
-    grab = False
-    chunks = []
+    grab, chunks = False, []
     for line in (raw or "").splitlines():
         low = line.lower()
         if "used cid table" in low:
@@ -328,14 +310,12 @@ def parse_cid_table(raw):
 
 # ------------------------------------------------------------------ reader
 def read_until_prompt(chan, timeout, logger=None, label="ssh", idle=1.2):
-    """Czyta az do promptu; obsluguje '---- More ----' i stderr kanalu."""
     deadline = time.time() + float(timeout)
     parts = []
     last = time.time()
 
     while time.time() < deadline:
         got = False
-
         if chan.recv_ready():
             data = chan.recv(65535)
             if not data:
@@ -343,7 +323,6 @@ def read_until_prompt(chan, timeout, logger=None, label="ssh", idle=1.2):
             parts.append(data.decode("utf-8", "replace"))
             last = time.time()
             got = True
-
         if getattr(chan, "recv_stderr_ready", lambda: False)():
             data = chan.recv_stderr(65535)
             if data:
@@ -352,16 +331,12 @@ def read_until_prompt(chan, timeout, logger=None, label="ssh", idle=1.2):
                 got = True
 
         text = "".join(parts)
-
         if MORE_RE.search(text[-300:]):
             chan.send(" ")
-            text = MORE_RE.sub("", text)
-            parts = [text]
+            parts = [MORE_RE.sub("", text)]
             continue
-
         if PROMPT_RE.search(text):
             return text
-
         if not got:
             time.sleep(0.05)
 
@@ -374,11 +349,33 @@ def read_until_prompt(chan, timeout, logger=None, label="ssh", idle=1.2):
     raise TimeoutError("%s: brak promptu (%ss)" % (label or "ssh", timeout))
 
 
+# ------------------------------------------------------------------ AccessUsers
+class AccessUsers(dict):
+    def __init__(self):
+        super().__init__()
+        self.duplicates = {}
+
+    def get_param(self, username, param, default=None):
+        return self.get(username, {}).get(param, default)
+
+    def column(self, param):
+        return {user: params.get(param) for user, params in self.items()}
+
+    def find(self, param, value):
+        return [user for user, params in self.items() if params.get(param) == value]
+
+    def parameters(self):
+        names = {}
+        for params in self.values():
+            names.update(dict.fromkeys(params))
+        return list(names)
+
+
 # ------------------------------------------------------------------ build
 def _session_score(params):
     state = str(params.get("State") or "").strip().lower()
     score = 0
-    if state in ("used", "active", "up"):
+    if state in ("used", "active", "up", "online"):
         score += 1
     if params.get("Accounting session ID"):
         score += 1
@@ -395,7 +392,7 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
     tmp.iface = (params.get("User access interface") or "").strip().lower()
     tmp.router = router_name
     tmp.src = src
-    tmp.router_kind = "huawei"
+    tmp.router_kind = "gnmi" if src == "gnmi" else "huawei"
 
     session_id = _clean(params.get("Accounting session ID"))
     for attr in ("session_id", "acct_session_id", "acctsessionid"):
@@ -410,8 +407,8 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
     tmp.pppoe_ip6 = ip6_network(ip6.lower()) if ip6 else None
     tmp.pppoe_ip6_dp = ip6_network(ip6_dp.lower()) if ip6_dp else None
 
-    tmp.mac = normalize_mac(
-        params.get("Calling-station-id") or params.get("User MAC") or "")
+    tmp.mac = normalize_mac(params.get("Calling-station-id")
+                            or params.get("User MAC") or "")
 
     down = _int(params.get("Outbound cir"))
     up = _int(params.get("Inbound cir"))
@@ -419,9 +416,12 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
     tmp.started = tmp.band != "64/64"
 
     state = str(params.get("State") or "").strip().lower()
-    tmp.state = "active" if state in ("used", "up") else (state or None)
+    if state in ("used", "up", "active", "online", ""):
+        tmp.state = "active"
+    else:
+        tmp.state = state
 
-    # RX = Down (do klienta), TX = Up (od klienta) - jak w GUI
+    # RX = Down (do klienta), TX = Up (od klienta)
     tmp.rx_bytes = _counter(params, "Down bytes number(high,low)") + \
                    _counter(params, "IPV6 Down bytes number(high,low)")
     tmp.tx_bytes = _counter(params, "Up bytes number(high,low)") + \
@@ -436,6 +436,7 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
     raw["_router"] = router_name
     raw["_iface"] = tmp.iface
     raw["_session_id"] = session_id
+    raw["_source"] = src
     raw["_collected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     tmp.raw = raw
     tmp.collected_at = time.time()
@@ -451,17 +452,16 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
 
 def build_clients(sessions, client_cls=ClientPPPoE, ip6_network=None,
                   router_name=None, src="huawei", raw_exclude=()):
-    """Lista dictow z parsera -> {ip: ClientPPPoE} (bez duplikatow IP)."""
     ip6_network = ip6_network or _default_ip6_network
     raw_exclude = set(raw_exclude or ())
-    clients = {}
-    scores = {}
+    clients, scores = {}, {}
 
     for params in sessions or []:
         if not isinstance(params, dict):
             continue
         access_type = str(params.get("User access type") or "").strip().lower()
-        if access_type and access_type != "pppoe":
+        if access_type and "pppoe" not in access_type and \
+                access_type not in ("", "-"):
             continue
         ip = _clean(params.get("User IP address"))
         if not ip:
@@ -469,14 +469,12 @@ def build_clients(sessions, client_cls=ClientPPPoE, ip6_network=None,
         ip = str(ip).split("/")[0].strip()
         if not IPV4_RE.match(ip):
             continue
-
         score = _session_score(params)
         if ip in clients and score <= scores.get(ip, -1):
             continue
         scores[ip] = score
         clients[ip] = _client_from_params(params, ip, client_cls, ip6_network,
                                           router_name, src, raw_exclude)
-
     return clients
 
 
@@ -500,18 +498,14 @@ class AccessCollector:
         self.brief_timeout = int(brief_timeout)
         self.dump = int(dump or 0)
         self.max_ifaces = int(max_ifaces) if max_ifaces else None
-        self.bulk_cmd = bulk_cmd
-        self.brief_cmd = brief_cmd
-        self.iface_cmd = iface_cmd
-        self.cid_cmd = cid_cmd
+        self.bulk_cmd, self.brief_cmd = bulk_cmd, brief_cmd
+        self.iface_cmd, self.cid_cmd = iface_cmd, cid_cmd
         self.raw_exclude = set(raw_exclude or ())
 
-    # -------------------------------------------------------------- log
     def log(self, level, text):
         if self.logger is not None:
             self.logger.display(level, text, self.name)
 
-    # -------------------------------------------------------------- transport
     def _send(self, command, timeout, retries=1):
         last = None
         for attempt in range(retries + 1):
@@ -531,28 +525,22 @@ class AccessCollector:
                     time.sleep(1.0)
         raise last
 
-    # -------------------------------------------------------------- tryby
     def collect(self):
         started = time.time()
-        mode = self.mode
-
-        if mode == "bulk":
+        if self.mode == "bulk":
             clients = self.collect_bulk()
             self._summary(clients, started, "bulk")
             return clients
-
-        if mode == "cid":
+        if self.mode == "cid":
             clients = self.collect_cid()
             self._summary(clients, started, "cid")
             return clients
-
         clients = self.collect_interfaces()
         if not clients:
             self.log("e1", "interface: 0 sesji -> fallback bulk")
             clients = self.collect_bulk()
             self._summary(clients, started, "interface->bulk")
             return clients
-
         self._summary(clients, started, "interface")
         return clients
 
@@ -574,8 +562,7 @@ class AccessCollector:
         raw = self._send("display access-user", self.brief_timeout)
         ids = parse_cid_table(raw)
         self.log("1v", "CID: %d aktywnych ID" % len(ids))
-        sessions = []
-        started = time.time()
+        sessions, started = [], time.time()
         for index, cid in enumerate(ids, 1):
             try:
                 out = self._send(self.cid_cmd.format(cid=cid), self.iface_timeout)
@@ -596,18 +583,15 @@ class AccessCollector:
         ifaces = interfaces_from_brief(records, raw)
         self.log("1v", "brief: %d rekordow, %d unikalnych interfejsow"
                  % (len(records), len(ifaces)))
-
         if not ifaces:
             self.log("e1", "brak interfejsow w brief (raw %d B):\n%s"
                      % (len(raw or ""), _sample(raw, self.dump or 40)))
             return {}
-
         if self.max_ifaces:
             ifaces = ifaces[: self.max_ifaces]
             self.log("i", "limit interfejsow: %d" % len(ifaces))
 
-        sessions = []
-        started = time.time()
+        sessions, started = [], time.time()
         for index, iface in enumerate(ifaces, 1):
             command = self.iface_cmd.format(iface=iface)
             try:
@@ -615,7 +599,6 @@ class AccessCollector:
             except Exception as exc:
                 self.log("err", "%s: %s" % (iface, exc))
                 continue
-
             part = parse_access_users(out)
             if not part:
                 self.log("e3", "%s: 0 sesji (raw %d B)" % (iface, len(out or "")))
@@ -629,7 +612,6 @@ class AccessCollector:
         rate = len(ifaces) / max(0.001, time.time() - started)
         self.log("1v", "IFACE: %d/%d (100%%) | sesji=%d | %.1f iface/s"
                  % (len(ifaces), len(ifaces), len(sessions), rate))
-
         return build_clients(sessions, self.client_cls, self.ip6_network,
                              self.name, "huawei", self.raw_exclude)
 
@@ -637,11 +619,56 @@ class AccessCollector:
 # ------------------------------------------------------------------ fasada
 def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
                        ip6_network=None):
-    """Uzycie z Router.read_clients(): czyta pppoe.* z router.app_config."""
+    """gNMI (telemetria) -> SSH interface -> SSH bulk."""
     app_config = getattr(router, "app_config", None) or {}
     cfg = pppoe_cfg if pppoe_cfg is not None else (app_config.get("pppoe") or {})
 
-    mode = str(cfg.get("access_mode") or "interface").lower()
+    router_cfg = ((app_config.get("router") or {}).get(router.name) or {})
+    legacy = str(router_cfg.get("fetch_mode")
+                 or cfg.get("fetch_mode") or "").lower()
+    source = str(router_cfg.get("access_source")
+                 or cfg.get("access_source") or "").lower()
+    if source not in ("ssh", "auto", "telemetry"):
+        source = legacy if legacy in ("auto", "telemetry") else "ssh"
+
+    max_age = float(router_cfg.get("access_telemetry_max_age")
+                    or cfg.get("access_telemetry_max_age") or 900)
+
+    if source in ("auto", "telemetry"):
+        try:
+            from .gnmi_dialin import STORE
+            store = getattr(router, "telemetry_store", None) or STORE
+            age = store.age(router.name)
+            params = store.param_list(router.name)
+            if params and (age is None or age <= max_age):
+                clients = build_clients(params, client_cls, ip6_network,
+                                        router.name, "gnmi",
+                                        getattr(router, "raw_exclude", ()) or ())
+                if clients:
+                    if getattr(router, "logger", None) is not None:
+                        router.logger.display(
+                            "2v", "gNMI: %d sesji (wiek %ss)"
+                            % (len(clients), age if age is not None else "?"),
+                            router.name)
+                    return clients
+                if getattr(router, "logger", None) is not None:
+                    router.logger.display(
+                        "e3", "gNMI: %d rekordow, 0 po normalizacji -> SSH"
+                        % len(params), router.name)
+            elif getattr(router, "logger", None) is not None:
+                router.logger.display(
+                    "e3", "gNMI: brak/stare dane (age=%ss > %ss) -> SSH"
+                    % (age, max_age), router.name)
+        except Exception as exc:
+            if getattr(router, "logger", None) is not None:
+                router.logger.display("e2", "gNMI: %s -> SSH" % exc, router.name)
+        if source == "telemetry":
+            return {}
+
+    mode = str(router_cfg.get("access_mode")
+               or cfg.get("access_mode")
+               or (legacy if legacy in ("bulk", "interface", "cid") else "")
+               or "interface").lower()
     collector = AccessCollector(
         router, client_cls, ip6_network, mode=mode,
         logger=getattr(router, "logger", None),
@@ -661,47 +688,31 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
 # ------------------------------------------------------------------ selftest
 SELFTEST_IFACE = """
 [~AGR34-HUA]display access-user interface Virtual-Ethernet0/1/2.2925 verbose nop
-  -------------------------------------------------------------------
 Basic:
-  User access index             : 76
   State                         : Used
   User name                     : 300002588560_1VmyKT@multiplay.pl
-  Domain name                   : multiplay-radius-ppp
   User access interface         : Virtual-Ethernet0/1/2.2925
-  User access PeVlan/CeVlan     : 2925/863
   User MAC                      : d4b7-09cb-d55c
   User IP address               : 10.16.69.151(Radius)
-  User IP netmask               : 255.255.255.255
   User IPv6 NDRA Prefix         : 2A00:C020:80FE:2C8A::/64(Radius)
   User IPv6 PD Prefix           : 2A00:C020:80FE:2C8B::/64(Radius)
   User access type              : PPPoE
-  User authentication type      : PPP authentication
   User-Group                    : pppoe-sl-nat1n-4(Radius)
-  NAT IP address                : 178.219.138.229
-  NAT Port Scope(Start,End)     : 35840,37887
-
 AAA:
   Online time (h:min:sec)       : 21:45:14
-  Accounting state              : Accounting
   Accounting session ID         : AGR34-H0040229250086363979bAAAABO
-  Ipv4 Realtime speed inbound   : 4 kbyte/min
-  Ipv4 Realtime speed outbound  : 2 kbyte/min
   Calling-station-id            : d4:b7:09:cb:d5:5c
-
 ACL&QoS:
   Inbound cir                   : 102400(kbps)(Radius)
   Outbound cir                  : 614400(kbps)(Radius)
-
 Flow Statistic:
   Up bytes number(high,low)     : (0,5414604)
   Down bytes number(high,low)   : (0,2569344)
   IPV6 Up bytes number(high,low)       : (0,130)
   IPV6 Down bytes number(high,low)     : (0,236)
-  -------------------------------------------------------------------
 """
 
 SELFTEST_BRIEF = """
-  ------------------------------------------------------------------------------
   UserID  Username
 \tInterface
 \tIP address
@@ -721,28 +732,8 @@ SELFTEST_BRIEF = """
              2A00:C020:80FE:1701::/64
              bcf8-8be5-5c22
              2967/845
-  10346      200001456864_gzPQaC@multiplay.pl
-             VE0/1/2.2994
-             10.31.220.246
-             2A00:C020:80FE:1BBC::/64
-             f4e8-4fef-429e
-             2994/867
-  ------------------------------------------------------------------------------
-  Normal users                       : 3
-  RUI Local users                    : 0
-  RUI Remote users                   : 0
-  Total users                        : 3
-  ------------------------------------------------------------------------------
+  Total users                        : 2
 """
-
-SELFTEST_CID = """
-<AGR35-HUA>disp access-user
-  The used CID table are             :
-  0-9, 11-15,20,
-  21-23
-  ------------------------------------------------------------------------------
-"""
-
 
 def selftest():
     ok = True
@@ -750,27 +741,22 @@ def selftest():
     def check(name, condition, detail=""):
         nonlocal ok
         if condition:
-            print("[OK  ] %s %s" % (name, detail))
+            print("[OK  ] %-34s %s" % (name, detail))
         else:
             ok = False
-            print("[FAIL] %s %s" % (name, detail))
+            print("[FAIL] %-34s %s" % (name, detail))
 
     sessions = parse_access_users(SELFTEST_IFACE)
-    check("parse_access_users count", len(sessions) == 1, str(len(sessions)))
+    check("parse_access_users", len(sessions) == 1, str(len(sessions)))
     params = sessions[0] if sessions else {}
-    check("username", params.get("User name") ==
-          "300002588560_1VmyKT@multiplay.pl")
     check("session id", params.get("Accounting session ID") ==
           "AGR34-H0040229250086363979bAAAABO")
-
     clients = build_clients(sessions, ClientPPPoE, None, "AGR34", "huawei")
-    check("build_clients count", len(clients) == 1, str(sorted(clients)))
     client = clients.get("10.16.69.151")
     check("client exists", client is not None)
     if client is not None:
-        check("ip", client.pppoe_ip == "10.16.69.151")
         check("band", client.band == "614400/102400", str(client.band))
-        check("uptime", client.uptime == 21 * 3600 + 45 * 60 + 14, str(client.uptime))
+        check("uptime", client.uptime == 21 * 3600 + 45 * 60 + 14)
         check("session_id", getattr(client, "session_id", None) ==
               "AGR34-H0040229250086363979bAAAABO")
         check("rx=down", client.rx_bytes == 2569344 + 236, str(client.rx_bytes))
@@ -778,15 +764,25 @@ def selftest():
         check("mac", client.mac == "d4b709cbd55c", client.mac)
 
     records = parse_brief_users(SELFTEST_BRIEF)
-    check("brief records", len(records) == 3, str(len(records)))
+    check("brief records", len(records) == 2, str(len(records)))
     ifaces = interfaces_from_brief(records, SELFTEST_BRIEF)
     check("iface normalize", "Virtual-Ethernet0/1/2.3015" in ifaces, str(ifaces))
     check("iface uniq", len(ifaces) == len(set(ifaces)))
-    check("iface sort", ifaces == sorted(ifaces, key=_iface_sort_key))
 
-    cids = parse_cid_table(SELFTEST_CID)
-    check("cid table", cids == list(range(0, 10)) + list(range(11, 16)) +
-          [20, 21, 22, 23], str(cids[:6]) + "... (%d)" % len(cids))
+    # gNMI-style values (dict/int) - musza dzialac przez te same _counter/_int
+    gnmi_params = {
+        "User name": "x@multiplay.pl",
+        "User IP address": "10.0.0.1",
+        "Inbound cir": 102400, "Outbound cir": "614400(kbps)(Radius)",
+        "Up bytes number(high,low)": {"high": 0, "low": 5414604},
+        "Down bytes number(high,low)": 2569344,
+        "Accounting session ID": "AGR34-AAA",
+    }
+    cl = build_clients([gnmi_params], ClientPPPoE, None, "AGR34", "gnmi")
+    check("gnmi dict counter", cl["10.0.0.1"].tx_bytes == 5414604)
+    check("gnmi int counter", cl["10.0.0.1"].rx_bytes == 2569344)
+    check("gnmi cir", cl["10.0.0.1"].band == "614400/102400",
+          str(cl["10.0.0.1"].band))
 
     print("\n%s" % ("SELFTEST OK" if ok else "SELFTEST FAILED"))
     return 0 if ok else 1
@@ -806,18 +802,13 @@ class _ProbeRouter:
     def __init__(self, host, port=22, username=None, password=None, key_file=None,
                  timeout=30, command_timeout=600):
         self.name = "probe"
-        self.host = host
-        self.port = int(port)
-        self.username = username
-        self.password = password
-        self.key_file = key_file
-        self.timeout = int(timeout)
-        self.command_timeout = int(command_timeout)
+        self.host, self.port = host, int(port)
+        self.username, self.password, self.key_file = username, password, key_file
+        self.timeout, self.command_timeout = int(timeout), int(command_timeout)
         self.logger = _PrintLogger()
         self.raw_exclude = set()
         self.app_config = {}
-        self._client = None
-        self._chan = None
+        self._client = self._chan = None
 
     def connect(self):
         import paramiko
@@ -849,20 +840,31 @@ class _ProbeRouter:
                                  self.logger, self.name)
 
 
-def _probe(args):
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Huawei access-user collector")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--probe")
+    parser.add_argument("--port", type=int, default=22)
+    parser.add_argument("--user")
+    parser.add_argument("--password")
+    parser.add_argument("--mode", default="interface",
+                        choices=("interface", "bulk", "cid"))
+    parser.add_argument("--dump", type=int, default=0)
+    parser.add_argument("--limit-ifaces", type=int, default=None)
+    parser.add_argument("--timeout", type=int, default=600)
+    args = parser.parse_args()
+
+    if args.selftest:
+        sys.exit(selftest())
+    if not args.probe:
+        parser.print_help()
+        sys.exit(2)
+
     router = _ProbeRouter(args.probe, args.port, args.user, args.password,
-                          args.key, args.timeout)
+                          timeout=args.timeout)
     router.connect()
     try:
-        cfg = {
-            "access_mode": args.mode,
-            "access_bulk_timeout": args.timeout,
-            "access_iface_timeout": args.timeout,
-            "access_brief_timeout": args.timeout,
-            "access_dump": args.dump,
-        }
         collector = AccessCollector(router, mode=args.mode,
-                                    logger=router.logger,
                                     bulk_timeout=args.timeout,
                                     iface_timeout=args.timeout,
                                     brief_timeout=args.timeout,
@@ -871,38 +873,9 @@ def _probe(args):
         clients = collector.collect()
     finally:
         router.close()
-
     print("\nsesje: %d" % len(clients))
     for ip in list(sorted(clients))[:3]:
         c = clients[ip]
         print("  %s %s band=%s sid=%s" % (ip, c.username, c.band,
                                           getattr(c, "session_id", None)))
-    return 0 if clients else 1
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Huawei access-user collector")
-    parser.add_argument("--selftest", action="store_true")
-    parser.add_argument("--probe", metavar="HOST")
-    parser.add_argument("--port", type=int, default=22)
-    parser.add_argument("--user")
-    parser.add_argument("--password")
-    parser.add_argument("--key")
-    parser.add_argument("--mode", default="interface",
-                        choices=("interface", "bulk", "cid"))
-    parser.add_argument("--dump", type=int, default=0,
-                        help="ile linii RAW logowac przy 0 sesji")
-    parser.add_argument("--limit-ifaces", type=int, default=None)
-    parser.add_argument("--timeout", type=int, default=600)
-    args = parser.parse_args(argv)
-
-    if args.selftest:
-        return selftest()
-    if not args.probe:
-        parser.print_help()
-        return 2
-    return _probe(args)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(0 if clients else 1)

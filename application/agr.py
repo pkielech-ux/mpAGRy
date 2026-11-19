@@ -23,7 +23,7 @@ from .redis_server import RedisGuard
 from .router import RouterPool
 from .cache import ActionLog, HistoryStore, SessionCache, StateStore
 import time
-from .telemetry import TelemetryServer, TelemetryStore
+# from .telemetry import TelemetryServer, TelemetryStore
 
 VERSION = "2.0.0"
 
@@ -45,14 +45,17 @@ class MPAGR:
         self.cache = SessionCache(self.r, prefix)
         self.action_log = ActionLog(self.r, prefix)
         self.logger.attach_redis(self.r, f"{prefix}:log")
-        self.telemetry_store = TelemetryStore(self.cfg, self.logger)
-        self.telemetry_server = TelemetryServer(self.telemetry_store, self.cfg, self.logger)
-        self.routers = RouterPool(self.cfg, self.logger, telemetry_store=self.telemetry_store)
+        # --- telemetria gNMI (dial-in przez gnmic) — JEDEN magazyn ---
+        from . import gnmi_dialin
+        self.telemetry_store = gnmi_dialin.STORE
+        self.gnmi = gnmi_dialin.GnmiDialinManager(
+            self.cfg, self.logger, self.telemetry_store)
 
         Mem.bind(self.cfg, self.state)
 
         self.db = DB(self.cfg, self.logger)
-        self.routers = RouterPool(self.cfg, self.logger)
+        self.routers = RouterPool(
+            self.cfg, self.logger, telemetry_store=self.telemetry_store)
         self.comparator = Comparator(self.cfg, self.logger)
 
         hist_cfg = ((self.cfg.get("pppoe") or {}).get("history") or {})
@@ -65,6 +68,7 @@ class MPAGR:
         )
         self.radius = RadiusControl(self.cfg, self.logger, self.db, state=self.state,
                                     nas_resolver=self._nas_for_router)
+
         self.executor = ActionExecutor(
             config=self.cfg,
             logger=self.logger,
@@ -85,7 +89,6 @@ class MPAGR:
         self.jobs.register("refresh", self._job_refresh)
 
 
-
         self.diag = Diagnostics(self, self.logger)
         self.jobs.register("terminate", self._job_terminate)
         self.jobs.register("bulk_terminate", self._job_bulk_terminate)
@@ -94,14 +97,6 @@ class MPAGR:
         self._lock_fh = None
         self._api_server = None
 
-    def _nas_for_router(self, router_name):
-        """Adres docelowy CoA/DM z config.json (nie używa adresu SSH router.host)."""
-        router = self.routers.get(router_name)
-        if router is not None:
-            nas = getattr(router, "radius_nas", None)
-            if nas not in (None, ""):
-                return str(nas).strip()
-        return None
     # ------------------------------------------------------------------ lock
     def acquire_lock(self, name="mpagr") -> bool:
         import fcntl
@@ -400,7 +395,8 @@ class MPAGR:
             "pid": os.getpid(),
             "uptime": Mem.uptime(),
             "verbose": self.cfg.get("verbose"),
-            "telemetry": self.telemetry_server.status(),
+            "telemetry": {"store": self.telemetry_store.status(),
+                        "gnmi": self.gnmi.status()},
             "sleep_time": self.cfg.get("sleep_time"),
             "redis": {"available": self.redis_guard.is_available(),
                       "queue_jobs": self.jobs.size()},
@@ -455,10 +451,10 @@ class MPAGR:
 
         self.spawn("PPPoE_WATCH", self.ppp.pppoe_watch)
         self.spawn("JOBS", self.jobs.worker)
+        self.gnmi.start()
 
         sleep_time = int(self.cfg.get("sleep_time", 90))
         self.logger.display("p1", f"main loop start (sleep_time={sleep_time}s)", "MAIN")
-        self.telemetry_server.start()
 
         try:
             while True:
@@ -490,10 +486,13 @@ class MPAGR:
         return 0
 
     def shutdown(self):
+        try:
+            self.gnmi.stop()
+        except Exception:
+            pass
         self.ppp.stop()
         self.jobs.stop()
         self.routers.close()
         self.db.close()
         self.release_lock()
-        self.telemetry_server.stop()
         self.logger.display("p2", "shutdown complete", "MAIN")

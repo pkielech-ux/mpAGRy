@@ -323,6 +323,18 @@ def create_app(app_ctx) -> FastAPI:
     def diag_timeline(ident: str, days: Optional[int] = None):
         return diag.timeline(ident, days=days)
 
+    @api.get("/diag/history_mysql/{ident}", dependencies=[read])
+    def diag_history_mysql(ident: str, hours: int = 24,
+                           limit: int = Query(5000, le=20000)):
+        from . import history as hist
+        store = hist.attach(app_ctx.cfg, app_ctx.logger)
+        if store is None:
+            raise HTTPException(status_code=503, detail="history_db nieaktywne")
+        since = time.time() - hours * 3600
+        rows = store.series(ident, since_ts=since, limit=limit)
+        return {"ident": ident, "hours": hours, "count": len(rows),
+                "health": store.health(), "rows": rows}
+
     # -------------------------------------------------------------- terminate
     @api.post("/diag/terminate", dependencies=[write])
     def diag_terminate(body: TerminateRequest, principal=Depends(principal_of)):
@@ -712,21 +724,6 @@ def create_app(app_ctx) -> FastAPI:
             principal_of(request)
         return Response(content=render_metrics(app_ctx, cfg),
                         media_type="text/plain; version=0.0.4; charset=utf-8")
-
-    @api.post("/telemetry/ingest", dependencies=[write])
-    async def telemetry_ingest(request: Request, router: Optional[str] = None):
-        store = getattr(app_ctx, "telemetry_store", None)
-        if store is None:
-            raise HTTPException(status_code=501, detail="telemetria nie jest aktywna")
-        body = await request.body()
-        peer_ip = request.client.host if request.client else None
-        count = store.ingest_json(body, router_hint=router, peer_ip=peer_ip)
-        return {"status": "ok", "ingested": count, "router": router}
-
-    @api.get("/telemetry/status", dependencies=[read])
-    def telemetry_status():
-        srv = getattr(app_ctx, "telemetry_server", None)
-        return srv.status() if srv else {"enabled": False}
 
     api.include_router(create_web_router(app_ctx))
     api.include_router(create_grafana_router(app_ctx, read))

@@ -125,7 +125,7 @@ def clean_value(value):
     return None if text in ("", "-", "none", "null") else text
 
 
-def extract_session_id(params):
+def extract_session_id_old(params):
     """Wyciąga Acct-Session-Id ze słownika parametrów routera (Huawei/cache)."""
     if not isinstance(params, dict) or not params:
         return None
@@ -140,6 +140,22 @@ def extract_session_id(params):
                 return cleaned
     return None
 
+def extract_session_id(params):
+    """Acct-Session-Id z dict: SSH 'Accounting session ID' lub gNMI 'acct-session-id'."""
+    if not isinstance(params, dict):
+        return None
+    for key in ("Accounting session ID", "acct-session-id", "session_id",
+                "acct_session_id", "acctsessionid"):
+        value = params.get(key)
+        if value:
+            return str(value).strip()
+    raw = params.get("raw") or {}
+    if isinstance(raw, dict):
+        for key in ("_session_id", "Accounting session ID", "acct-session-id"):
+            value = raw.get(key)
+            if value:
+                return str(value).strip()
+    return None
 
 def parse_time_limit(value):
     """'1200 second(Radius)' -> (1200, 'Radius')."""

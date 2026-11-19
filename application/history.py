@@ -176,22 +176,23 @@ class HistoryDB:
                "state, uptime, rx_bytes, tx_bytes) VALUES "
                "(%%s,%%s,%%s,%%s,%%s,%%s,%%s,%%s,%%s,%%s,%%s)" % self.table)
         cursor = None
-        try:
-            cursor = conn.cursor()
-            cursor.executemany(sql, rows)
-            self._last.update(updates)
-            self._log("2v", "zapisano %d probek" % len(rows))
-        except Exception as exc:
-            self.last_error = "%s: %s" % (type(exc).__name__, exc)
-            self._log("e3", "INSERT: %s" % self.last_error)
-            self._close()
-            return 0
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
+        with self._lock:
+            try:
+                cursor = conn.cursor()
+                cursor.executemany(sql, rows)
+                self._last.update(updates)
+                self._log("2v", "zapisano %d probek" % len(rows))
+            except Exception as exc:
+                self.last_error = "%s: %s" % (type(exc).__name__, exc)
+                self._log("e3", "INSERT: %s" % self.last_error)
+                self._close()
+                return 0
+            finally:
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except Exception:
+                        pass
         self._maybe_prune(now)
         return len(rows)
 
