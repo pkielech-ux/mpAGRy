@@ -741,30 +741,46 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
             store = getattr(router, "telemetry_store", None) or STORE
             age = store.age(router.name)
             params = store.param_list(router.name)
-            if params and (age is None or age <= max_age):
+            fresh = params and (age is None or age <= max_age)
+
+            if fresh:
                 clients = build_clients(params, client_cls, ip6_network,
                                         router.name, "gnmi",
-                                        getattr(router, "raw_exclude", ()) or ())
+                                        getattr(router, "raw_exclude", ()) or (),
+                                        logger=router.logger)
                 if clients:
-                    if getattr(router, "logger", None) is not None:
-                        router.logger.display(
-                            "2v", "gNMI: %d sesji (wiek %ss)"
-                            % (len(clients), age if age is not None else "?"),
-                            router.name)
+                    router.logger and router.logger.display(
+                        "2v", "gNMI: %d sesji (wiek %ss)"
+                              % (len(clients), age if age is not None else "?"),
+                        router.name)
                     return clients
-                if getattr(router, "logger", None) is not None:
-                    router.logger.display(
-                        "e3", "gNMI: %d rekordow, 0 po normalizacji -> SSH"
-                        % len(params), router.name)
-            elif getattr(router, "logger", None) is not None:
-                router.logger.display(
-                    "e3", "gNMI: brak/stare dane (age=%ss > %ss) -> SSH"
-                    % (age, max_age), router.name)
+
+            # --- NOWE: nie swieze, ale mamy dane. SSH tylko gdy jawnie kazano. ---
+            stale_policy = str(
+                router_cfg.get("access_stale_policy")
+                or cfg.get("access_stale_policy") or "gnmi").lower()
+
+            if params and stale_policy == "gnmi":
+                clients = build_clients(params, client_cls, ip6_network,
+                                        router.name, "gnmi",
+                                        getattr(router, "raw_exclude", ()) or (),
+                                        logger=router.logger)
+                if clients:
+                    router.logger and router.logger.display(
+                        "e3", "gNMI: dane NIEAKTUALNE (wiek %ss > %ss), "
+                              "uzywam %d sesji zamiast SSH (access_stale_policy=gnmi)"
+                              % (age, max_age, len(clients)), router.name)
+                    return clients
+
+            router.logger and router.logger.display(
+                "e3", "gNMI: brak/stare dane (age=%s > %ss) -> SSH"
+                      % (age if age is not None else "?", max_age), router.name)
         except Exception as exc:
-            if getattr(router, "logger", None) is not None:
-                router.logger.display("e2", "gNMI: %s -> SSH" % exc, router.name)
+            router.logger and router.logger.display(
+                "e2", "gNMI: %s -> SSH" % exc, router.name)
         if source == "telemetry":
             return {}
+
 
     mode = str(router_cfg.get("access_mode")
                or cfg.get("access_mode")

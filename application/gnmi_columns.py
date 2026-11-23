@@ -266,7 +266,11 @@ def _merge_into(target, part):
 def fetch(cfg, address, logger=None, name="", paths=None,
           with_qos=True, with_flow=True, allow_flow_group=True,
           keep_empty=False, workers=None):
-    """Pelna tabela -> lista dictow (ksztalt jak pojedynczy 'get')."""
+    """Pelna tabela -> lista dictow (ksztalt jak pojedynczy 'get').
+
+    workers > 1: kolumny pobierane rownolegle (kazda = osobne polaczenie gNMI).
+    Limit bezpieczny: Huawei NE8000 domyslnie 4-8 sesji; z Telegrafem zostaw 3.
+    """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     cfg = cfg or {}
@@ -279,7 +283,6 @@ def fetch(cfg, address, logger=None, name="", paths=None,
     workers = max(1, min(workers, 6))
 
     merged, errors = {}, []
-    lock = __import__("threading").Lock()
 
     def _one(column):
         try:
@@ -308,17 +311,17 @@ def fetch(cfg, address, logger=None, name="", paths=None,
     _drain(paths)
 
     if with_flow:
+        grouped = False
         if allow_flow_group:
             try:
                 _merge_into(merged, fetch_column(cfg, address, FLOW_GROUP,
                                                  logger, name))
-                allow_flow_group = True
+                grouped = True
             except ColumnError:
                 if logger is not None:
                     logger.display("e3", "grupa %s nie przeszla -> 16 lisci"
                                    % FLOW_GROUP, name)
-                allow_flow_group = False
-        if not allow_flow_group:
+        if not grouped:
             _drain(list(FLOW_PATHS))
 
     nodes = []

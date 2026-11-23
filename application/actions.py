@@ -93,6 +93,31 @@ class ActionExecutor:
         except Exception as exc:
             self.logger.display("e3", "cooldown check pominiety: %s" % exc, "ACTION")
             return False
+    # ------------------------------------------------------------------ dead session
+    def _dead_key(self, action):
+        return "dead:%s:%s:%s" % (
+            action.router or "-",
+            str(action.username or "").lower(),
+            str(getattr(action, "session_id", "") or "-"),
+        )
+
+    def _is_dead(self, action):
+        if self.state is None:
+            return False
+        try:
+            return bool(self.state.get(self._dead_key(action)))
+        except Exception:
+            return False
+
+    def _mark_dead(self, action, seconds=None):
+        """CoA-NAK 503 / 201 = router nie ma sesji - nie ponawiaj przez N sekund."""
+        if self.state is None:
+            return
+        ttl = int(seconds or 1800)
+        try:
+            self.state.set(self._dead_key(action), int(time.time()), ttl=ttl)
+        except Exception as exc:
+            self.logger.display("e3", "dead mark: %s" % exc, "ACTION")
 
     def _mark_cooldown(self, action):
         if self.state is None or not self.cooldown:
