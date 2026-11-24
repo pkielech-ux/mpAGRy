@@ -20,8 +20,11 @@ SHOW_FIELDS = {
     "desc": "description",
 }
 
-RADACCT_COLS = ["start", "stop", "ip", "session_id", "cause", "duration", "rx", "tx", "nas"]
-RADACCT_ALIGN = {"duration": "r", "rx": "r", "tx": "r"}
+RADACCT_COLS = ["state", "start", "stop", "ip", "session_id", "cause",
+                "duration", "elapsed", "rx", "tx", "nas"]
+RADACCT_ALIGN = {"duration": "r", "elapsed": "r", "rx": "r", "tx": "r",
+                 "state": "c"}
+
 NAT444_COLS = ["public_ip", "ports", "start", "stop", "active", "minutes", "session_id"]
 NAT444_ALIGN = {"minutes": "r"}
 NAT1N_COLS = ["external_ip", "start", "stop", "active"]
@@ -206,6 +209,8 @@ class Diagnostics:
         self.history_limit = int(cfg.get("history_limit", 25))
         self.max_targets = int(cfg.get("max_targets", 25))
         self.action_limit = int(cfg.get("action_limit", 100))
+        self.radacct_days = int(cfg.get("radacct_days", 60))
+        self.history_limit = int(cfg.get("history_limit", 10))
         self.last_radacct_error = None
 
     # ------------------------------------------------------------ infrastruktura
@@ -332,7 +337,7 @@ class Diagnostics:
     def _radacct(self, ident, days=None, limit=None, active_only=False):
         """Historia z radacct; blad trafia do self.last_radacct_error (widoczny w notes)."""
         self.last_radacct_error = None
-        days = int(days or self.nat444_days)
+        days = int(days or self.radacct_days)
         limit = int(limit or self.history_limit)
         try:
             return self.ctx.db.pppoe_history(ident=ident, days=days, limit=limit,
@@ -400,6 +405,28 @@ class Diagnostics:
             bands[client.band or "brak"] = bands.get(client.band or "brak", 0) + 1
             states[client.state or "?"] = states.get(client.state or "?", 0) + 1
 
+        per_iface = {}
+        for client in clients:
+            key = (client.router or "?",
+                   (client.main_iface or client.iface or "-").lower())
+            item = per_iface.setdefault(key, {"n": 0, "rx": 0, "tx": 0,
+                                              "bands": {}})
+            item["n"] += 1
+            item["rx"] += client.rx_bytes or 0
+            item["tx"] += client.tx_bytes or 0
+            down, _up = client.band_pair()
+            if down:
+                item["bands"][down] = item["bands"].get(down, 0) + 1
+
+        iface_rows = []
+        for (router, iface), item in sorted(per_iface.items(),
+                                            key=lambda kv: -kv[1]["n"]):
+            top = (max(item["bands"].items(), key=lambda kv: kv[1])[0]
+                   if item["bands"] else None)
+            iface_rows.append([router, iface, item["n"],
+                               human_bytes(item["rx"]), human_bytes(item["tx"]),
+                               ("%s kbps" % top) if top else "-"])
+
         top_rx = sorted(clients, key=lambda c: c.rx_bytes or 0, reverse=True)[:10]
         top_tx = sorted(clients, key=lambda c: c.tx_bytes or 0, reverse=True)[:10]
         actions = self.actions(15)
@@ -427,12 +454,18 @@ class Diagnostics:
                 ("kolejka jobs", self._jobs_size()),
                 ("orphan_policy", ppp_cfg.get("orphan_policy", "report")),
                 ("dry_run", (getattr(self.ctx, "cfg", {}) or {}).get("dry_run")),
+                ("interfejsow (main)", len(per_iface)),
                 ("wersja", self._version()),
             ])],
             "tables": [
                 _table("Routery", ["router", "adres", "stan", "sesje", "last_ok", "blad"],
                        router_rows, align={"sesje": "r"},
                        footer=["SUM", "", "", total, "", ""]),
+                _table("Interfejsy (per main interface)",
+                       ["router", "interfejs", "sesje", "rx", "tx", "band dominujacy"],
+                       iface_rows, align={"sesje": "r", "rx": "r", "tx": "r"},
+                       note="NE: access-interface (Virtual-Ethernet…), "
+                            "accel: inbound-if (vlanXXX)"),
                 _table("Uptime sesji", ["bucket", "sesje"],
                        [[k, v] for k, v in buckets.items()], align={"sesje": "r"}),
                 _table("Top 10 RX", ["login", "ip", "rx", "tx"],
@@ -593,11 +626,27 @@ class Diagnostics:
 
         if not sessions:
             hist = self._radacct(ident, days=days, limit=limit)
-            result["notes"].append("brak aktywnej sesji w cache dla %s (offline?)" % ident)
+            result["notes"].insert(
+                0, "KLIENT NIE JEST AKTUALNIE POLACZONY (brak sesji w cache) - %s"
+                   % ident)
             if self.last_radacct_error:
                 result["notes"].append("radacct: %s" % self.last_radacct_error)
             if hist:
-                result["tables"].append(_table("radacct (%s dni)" % days, RADACCT_COLS, hist,
+                last = hist[0]
+                result["kv"].append(_kv("Ostatnia sesja (radacct)", [
+                    ("login", last.get("username")),
+                    ("ip", last.get("ip")),
+                    ("aktywna", "TAK" if last.get("active") else "NIE"),
+                    ("start", last.get("start")),
+                    ("stop", last.get("stop") or "-"),
+                    ("przyczyna", last.get("cause") or "-"),
+                    ("czas trwania", last.get("duration") or "-"),
+                    ("rx / tx", "%s / %s" % (last.get("rx"), last.get("tx"))),
+                    ("nas", last.get("nas")),
+                ]))
+                result["tables"].append(_table("radacct (%s dni, %s sesji)"
+                                               % (days, len(hist)),
+                                               RADACCT_COLS, hist,
                                                align=RADACCT_ALIGN))
             return result
 

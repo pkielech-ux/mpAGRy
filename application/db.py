@@ -390,16 +390,13 @@ class DB:
         }
 
     def pppoe_history(self, ident=None, days=None, limit=25, active_only=False,
-                      username=None, ip=None, session_id=None, unique_id=None, **kwargs):
-        """radacct: po login / acctuniqueid / acctsessionid / IPv4.
-
-        Tabela jest partycjonowana po acctstarttime — filtr daty jest OBOWIĄZKOWY.
-        **kwargs: kompatybilność ze starszymi wywołaniami.
-        """
+                      username=None, ip=None, session_id=None, unique_id=None,
+                      **kwargs):
         cfg = self.config.get("radius", {}) or {}
-        days = int(days or kwargs.get("days") or cfg.get("history_days", 30))
-        limit = max(1, int(limit or kwargs.get("limit") or 25))
+        days = int(days or kwargs.get("days") or cfg.get("radacct_days", 60))
+        limit = max(1, int(limit or kwargs.get("limit") or cfg.get("radacct_limit", 10)))
         since = datetime.now() - timedelta(days=days)
+
 
         ident = str(ident).strip() if ident is not None else None
         if username or (ident and "@" in ident and not self.IDENT_IP.match(ident)):
@@ -430,13 +427,17 @@ class DB:
         except Exception as exc:
             self.logger.display("err", f"radacct: {exc}", "DB")
             return []
-
         out = []
+        now = datetime.now()
         for row in rows or []:
             start, stop = row.get("acctstarttime"), row.get("acctstoptime")
+            is_active = stop is None
             seconds = row.get("acctsessiontime")
             if seconds is None and start and stop:
                 seconds = int((stop - start).total_seconds())
+            elapsed = (int((now - start).total_seconds())
+                       if (is_active and start) else None)
+
             out.append({
                 "session_id": row.get("acctsessionid"),
                 "unique_id": row.get("acctuniqueid"),
@@ -449,15 +450,17 @@ class DB:
                 "stop": str(stop) if stop else None,
                 "start_ts": start.timestamp() if start else None,
                 "stop_ts": stop.timestamp() if stop else None,
-                "duration": human_duration(seconds),
+                # aktywna sesja: BEZ czasu trwania, tylko znacznik i licznik
+                "duration": None if is_active else human_duration(seconds),
+                "elapsed": human_duration(elapsed) if is_active else None,
+                "state": "ACTIVE" if is_active else "CLOSED",
+                "active": is_active,
                 "rx": human_bytes(row.get("acctinputoctets")),
                 "tx": human_bytes(row.get("acctoutputoctets")),
                 "cause": row.get("acctterminatecause"),
                 "port": row.get("nasportid"),
-                "active": stop is None,
             })
         return out
-
     # ------------------------------------------------------------------ połączenia
     def conn(self, name: str) -> DBConn:
         if name not in self._conns:

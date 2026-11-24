@@ -50,6 +50,8 @@ FIELD_ALIASES = {
     "rx-octets-raw": "rx_bytes_raw", "tx-octets-raw": "tx_bytes_raw",
     "rx-bytes": "rx_bytes", "tx-bytes": "tx_bytes", "rx_bytes": "rx_bytes",
     "tx_bytes": "tx_bytes",
+    "inbound-if": "inbound_if", "inbound_if": "inbound_if",
+    "main-if": "inbound_if",
     "rx-pkts": "rx_pkts", "tx-pkts": "tx_pkts", "rx_packets": "rx_pkts",
     "tx_packets": "tx_pkts", "comp": "comp",
 }
@@ -390,8 +392,19 @@ class AccelClient:
             raw += self._read(timeout or self.command_timeout)
         return self._strip_echo(raw, line)
 
+    SESSION_FIELDS = ("ifname,inbound-if,username,calling-sid,ip,ip6,ip6-dp,"
+                      "rate-limit,state,rx-bytes-raw,tx-bytes-raw,"
+                      "rx-pkts,tx-pkts,uptime")
+
     def show_sessions(self, verbose=False):
-        return self.command("show sessions" + (" -v" if verbose else ""))
+        if verbose:
+            return self.command("show sessions -v")
+        out = self.command("show sessions " + SESSION_FIELDS)
+        # starsza wersja accela nie zna inbound-if -> cofnij do domyslnego
+        if "inbound-if" not in (out or "").lower():
+            return self.command("show sessions")
+        return out
+
 
     def show_stat(self):
         return self.command("show stat")
@@ -490,6 +503,7 @@ class AccelRouter:
                 continue
             tmp = client_cls()
             tmp.iface = str(row.get("ifname") or "").lower()
+            tmp.main_iface = str(row.get("inbound_if") or "").lower()
             tmp.username = str(row.get("username") or "").lower()
             tmp.pppoe_ip = ip
             tmp.mac = str(row.get("mac") or "").lower()

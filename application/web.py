@@ -9,13 +9,14 @@ PAGE = r"""<!doctype html>
 <title>MPAGR console</title>
 <style>
 #bulk-progress{position:sticky;top:48px;z-index:7}
+tr.hot td{background:#0d2a17;color:#7ee787}
 .bulk-bar{height:18px;background:#21262d;border-radius:5px;overflow:hidden;margin:8px 0}
 .bulk-fill{height:100%;background:#238636;transition:width .3s}
 :root{--bg:#0f1115;--fg:#d7dbe0;--dim:#8b949e;--acc:#58a6ff;--ok:#3fb950;--err:#f85149;--warn:#d29922;--bd:#30363d;--panel:#161b22}
 *{box-sizing:border-box}
 body{margin:0;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);color:var(--fg)}
 header{display:flex;gap:10px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--bd);position:sticky;top:0;background:var(--bg);z-index:8;flex-wrap:wrap}
-header b{color:var(--acc);letter-spacing:.08em}
+header b{color:var(--acc);letter-spacing:.08em}render
 nav button{background:none;border:1px solid transparent;color:var(--dim);padding:4px 10px;cursor:pointer;border-radius:4px;font:inherit}
 nav button.on{color:var(--fg);border-color:var(--bd);background:var(--panel)}
 input,select{background:#0d1117;border:1px solid var(--bd);color:var(--fg);padding:4px 8px;border-radius:4px;font:inherit}
@@ -194,8 +195,13 @@ function render(data,el){
     el.insertAdjacentHTML('beforeend','<table><thead><tr>'+
       t.columns.map(c=>`<th class="${al[c]==='r'?'r':(al[c]==='c'?'c':'')}">${esc(c)}</th>`).join('')+
       '</tr></thead><tbody>'+
-      rows.map(r=>'<tr>'+r.map((v,i)=>{const a=al[t.columns[i]];
-        return `<td class="${a==='r'?'r':(a==='c'?'c':'')}">${esc(v)}</td>`;}).join('')+'</tr>').join('')+
+          rows.map(r=>{
+        const hot = r.some(v=>v===true||v==='YES'||String(v).toUpperCase()==='ACTIVE');
+        return `<tr class="${hot?'hot':''}">`+
+          r.map((v,i)=>{const a=al[t.columns[i]];
+            return `<td class="${a==='r'?'r':(a==='c'?'c':'')}">${esc(v)}</td>`;}).join('')+
+          '</tr>';
+      }).join('')+
       (t.footer?'<tr class="dim">'+t.footer.map(v=>`<td>${esc(v)}</td>`).join('')+'</tr>':'')+
       '</tbody></table>');
     if(t.note) el.insertAdjacentHTML('beforeend',`<p class="dim">${esc(t.note)}</p>`);});
@@ -288,6 +294,10 @@ async function drawCharts(el,stats){
   if(tables[1]) html+=chartBars('Uptime sesji',tables[1].rows,0,1,'y');
   try{ const a=await api('/actions?limit=500'); html+=chartActions(a.actions); }catch(e){}
   el.insertAdjacentHTML('afterbegin',html+'</div>');
+    const ift = (tables||[]).find(t=>String(t.title||'').startsWith('Interfejsy'));
+  if(ift && ift.rows.length){
+    html += chartBars('Sesje per interfejs (top 12)', ift.rows, 1, 2, 'g');
+  }
 }
 
 function methodButtons(r){

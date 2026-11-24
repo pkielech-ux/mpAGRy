@@ -71,6 +71,10 @@ CORE_PATHS = (
     "access-user-aaa-info/ipv4-mtu",
     "access-user-aaa-info/mru",
     "access-user-aaa-info/dns-addr",
+    "access-user-aaa-info/ip4-acct-up-flw",
+    "access-user-aaa-info/ip4-acct-dn-flw",
+    "access-user-aaa-info/ip6-acct-up-flw",
+    "access-user-aaa-info/ip6-acct-dn-flw",
     "access-user-aaa-info/rds-template-name",
 )
 

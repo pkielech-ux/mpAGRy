@@ -190,6 +190,7 @@ class ClientPPPoE:
     pppoe_ip6_dp: str | None = None
     mac: str = ""
     iface: str = ""
+    main_iface: str | None = None
     user_group: str | None = None
     # QoS: KANONICZNIE "down/up" w kbps
     band: str | None = None

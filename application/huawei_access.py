@@ -19,6 +19,7 @@ import ipaddress
 import re
 import sys
 import time
+from datetime import datetime
 
 from .client import ClientPPPoE
 
@@ -125,6 +126,13 @@ def _hms_to_seconds(value):
         return None
     return h * 3600 + m * 60 + s
 
+def _seconds_since(text):
+    """'2026-11-24 11:04:33' -> sekundy od tej chwili (None gdy zly format)."""
+    try:
+        stamp = datetime.strptime(str(text).strip(), "%Y-%m-%d %H:%M:%S")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return max(0, int((datetime.now() - stamp).total_seconds()))
 
 def _default_ip6_network(value):
     return str(ipaddress.ip_network(str(value), strict=False))
@@ -468,6 +476,7 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
     tmp.username = (params.get("User name") or "").strip().lower()
     tmp.pppoe_ip = ip
     tmp.iface = (params.get("User access interface") or "").strip().lower()
+    tmp.main_iface = tmp.iface
     tmp.router = router_name
     tmp.src = src
     tmp.router_kind = "gnmi" if src == "gnmi" else "huawei"
@@ -524,6 +533,8 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
     tmp.tx_pkts = _counter(params, "Up packets number(high,low)") + \
                   _counter(params, "IPV6 Up packets number(high,low)")
     tmp.uptime = _hms_to_seconds(params.get("Online time (h:min:sec)"))
+    if tmp.uptime is None:
+        tmp.uptime = _seconds_since(params.get("Access start time"))
 
     raw = {k: v for k, v in params.items() if k not in raw_exclude}
     raw["_router"] = router_name

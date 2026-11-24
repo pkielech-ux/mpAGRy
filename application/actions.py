@@ -490,6 +490,19 @@ class ActionExecutor:
                 "method": resolved,
             })
 
+            if not force and self._is_dead(action):
+                record.update({
+                    "status": "skipped",
+                    "reason": "dead session: wczesniejszy NAK (503/201)",
+                    "duration_ms": 0,
+                })
+                self._store(record)
+                records.append(record)
+                self.logger.display(
+                    "2v", "%s %s@%s: pomijam (sesja oznaczona jako nieistniejaca)"
+                          % (action.kind, action.username, action.ip), "ACTION")
+                continue
+
             if not force and self._cooled(action):
                 record.update({
                     "status": "skipped",
@@ -558,7 +571,25 @@ class ActionExecutor:
             record["method"] = resolved
             record["duration_ms"] = int((time.time() - started) * 1000)
 
-            if record.get("status") == "ok":
+            status = str(record.get("status") or "").lower()
+            reply_code = record.get("code")
+            err = str(record.get("error") or "").lower()
+
+            if status == "ok":
+                self._mark_cooldown(action)
+            elif status == "error" and (
+                    reply_code in (42, 45)  # Disconnect-NAK / CoA-NAK
+                    or "session context not found" in err  # 503
+                    or "(503)" in err
+                    or "(201)" in err):  # Residual Session Removed
+                self._mark_dead(action)
+                self.logger.display(
+                    "e3", "%s %s@%s: NAK (%s) - martwa sesja na %ss"
+                          % (action.kind, action.username, action.ip,
+                             reply_code or err[:40],
+                             (self.config.get("pppoe", {}) or {}).get("dead_session_ttl", 1800)),
+                    "ACTION")
+            else:
                 self._mark_cooldown(action)
 
             level = "p2" if record.get("status") == "ok" else "e2"

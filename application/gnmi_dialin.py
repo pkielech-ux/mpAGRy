@@ -133,6 +133,14 @@ FIELD_ALIASES.update({
     "User access type": FIELD_ALIASES["User access type"] | {"acctype"},
     "User IPv6 NDRA Prefix": FIELD_ALIASES["User IPv6 NDRA Prefix"]
                              | {"ipv6llaaddrprefix", "ipv6llaaddrpre"},
+    "Ipv4 Realtime speed inbound": FIELD_ALIASES["Ipv4 Realtime speed inbound"]
+                                   | {"ip4acctupflw"},
+    "Ipv4 Realtime speed outbound": FIELD_ALIASES["Ipv4 Realtime speed outbound"]
+                                    | {"ip4acctdnflw"},
+    "Ipv6 Realtime speed inbound": FIELD_ALIASES["Ipv6 Realtime speed inbound"]
+                                   | {"ip6acctupflw"},
+    "Ipv6 Realtime speed outbound": FIELD_ALIASES["Ipv6 Realtime speed outbound"]
+                                    | {"ip6acctdnflw"},
     "User IPv6 PD Prefix": FIELD_ALIASES["User IPv6 PD Prefix"]
                            | {"ipv6pdaddrprefix", "ipv6pdaddrpre"},
     "User-Group": FIELD_ALIASES["User-Group"] | {"usrgrpname"},
@@ -265,10 +273,41 @@ def flatten_leaves(node, path=()):
         else:
             yield path + (name,), name, value
 
+def _fold_counters(node, depth=0):
+    """{'x': {'high':a,'low':b}} -> {'x': '(a,b)'}  (rekurencyjnie).
+
+    gnmi_columns sklada '-hi'/'-lo' w {'high','low'}, ale flatten_leaves()
+    rozkladal ten dict na dwa osobne liscie - i COUNTER_FIELDS nie widzialy
+    licznika. Stad RX/TX = 0. Po zlozeniu w '(a,b)' dziala _counter_value().
+    """
+    if depth > 24:
+        return node
+    if isinstance(node, list):
+        return [_fold_counters(v, depth + 1) for v in node]
+    if not isinstance(node, dict):
+        return node
+
+    out = {}
+    for key, value in node.items():
+        if isinstance(value, dict):
+            keys = {str(k).lower() for k in value}
+            if keys and keys <= {"high", "low", "hi", "lo"}:
+                high = value.get("high", value.get("High", value.get("hi", 0)))
+                low = value.get("low", value.get("Low", value.get("lo", 0)))
+                try:
+                    out[key] = "(%d,%d)" % (int(high), int(low))
+                except (TypeError, ValueError):
+                    out[key] = _fold_counters(value, depth + 1)
+                continue
+            out[key] = _fold_counters(value, depth + 1)
+        else:
+            out[key] = value
+    return out
 
 def to_params(node):
     if not isinstance(node, dict):
         return {}
+    node = _fold_counters(node)
     params, nat_start, nat_end = {}, None, None
 
     for path_keys, leaf, value in flatten_leaves(node):
