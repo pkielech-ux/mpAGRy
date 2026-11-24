@@ -223,17 +223,54 @@ def _env(cfg):
 class ColumnError(Exception):
     pass
 
+def _timeout_seconds(cfg):
+    """'300s'/'5m' -> sekundy (bez mylacego re.sub po cyfrach)."""
+    raw = str((cfg or {}).get("columns_timeout")
+              or (cfg or {}).get("timeout") or "120s").strip().lower()
+    try:
+        if raw.endswith("ms"):
+            return float(raw[:-2]) / 1000.0
+        if raw.endswith("m"):
+            return float(raw[:-1]) * 60.0
+        if raw.endswith("h"):
+            return float(raw[:-1]) * 3600.0
+        if raw.endswith("s"):
+            return float(raw[:-1])
+        return float(raw)
+    except ValueError:
+        return 120.0
+
+def _classify(stderr):
+    """Krotki kod przyczyny bledu gnmic - do logu i do decyzji o przerwaniu."""
+    low = (stderr or "").lower()
+    if "unauthenticated" in low or "authentication failed" in low:
+        return "AUTH"
+    if "session" in low and ("limit" in low or "maximum" in low or "max sessions" in low):
+        return "SESSIONS"
+    if "flag provided but not defined" in low or "unknown flag" in low:
+        return "FLAG"
+    if "resourceexhausted" in low or "message too big" in low or "response message too big" in low:
+        return "SIZE"
+    if "deadline" in low or "timeout" in low:
+        return "TIMEOUT"
+    if "invalidargument" in low:
+        return "PATH"
+    if "notfound" in low:
+        return "EMPTY"
+    if "connection refused" in low or "no such host" in low or "connect:" in low:
+        return "CONNECT"
+    return "OTHER"
 
 def fetch_column(cfg, address, column, logger=None, name="", timeout=None):
-    """Jedno zadanie 'get' po kolumne/grupe -> {index: drzewo}."""
+    """Jedno zadanie 'get' po kolumne/grupe -> {index: drzewo}.
+
+    Przy bledzie loguje CZTERY ostatnie linie stderr (a nie tylko ostatnia),
+    z krotkim kodem przyczyny: AUTH | SESSIONS | FLAG | SIZE | TIMEOUT | PATH | EMPTY.
+    """
     path = TABLE_PATH + "/" + column.strip("/")
     cmd = _base_cmd(cfg, address) + ["get", "--path", path]
     env = _env(cfg)
-
-    from .gnmi_dialin import interval_seconds
-
-    limit = timeout or (interval_seconds(
-        cfg.get("columns_timeout") or cfg.get("timeout") or "120s", 120) + 60)
+    limit = timeout or int(_timeout_seconds(cfg) + 60)
 
     started = time.time()
     proc = subprocess.run(cmd, capture_output=True, text=True,
@@ -241,12 +278,13 @@ def fetch_column(cfg, address, column, logger=None, name="", timeout=None):
     lasted = time.time() - started
 
     if proc.returncode != 0:
-        tail = (proc.stderr or "").strip().splitlines()
-        message = tail[-1] if tail else "rc=%s" % proc.returncode
+        lines = [l.strip() for l in (proc.stderr or "").splitlines() if l.strip()]
+        tail = " | ".join(lines[-4:]) if lines else "rc=%s" % proc.returncode
+        kind = _classify(proc.stderr)
         if logger is not None:
-            logger.display("e3", "kolumna %s: %s (%.1fs)"
-                           % (column, message[:160], lasted), name or None)
-        raise ColumnError(message)
+            logger.display("e3", "kolumna %s: [%s] %s (%.1fs)"
+                           % (column, kind, tail[:400], lasted), name or None)
+        raise ColumnError("[%s] %s" % (kind, tail))
 
     try:
         payload = json.loads(proc.stdout)
@@ -262,18 +300,17 @@ def fetch_column(cfg, address, column, logger=None, name="", timeout=None):
                        name or None)
     return merged
 
-
 def _merge_into(target, part):
     for index, tree in part.items():
         _deep_merge(target.setdefault(index, {}), [], tree)
 
 def fetch(cfg, address, logger=None, name="", paths=None,
           with_qos=True, with_flow=True, allow_flow_group=True,
-          keep_empty=False, workers=None):
+          keep_empty=False, workers=None, preflight=True):
     """Pelna tabela -> lista dictow (ksztalt jak pojedynczy 'get').
 
-    workers > 1: kolumny pobierane rownolegle (kazda = osobne polaczenie gNMI).
-    Limit bezpieczny: Huawei NE8000 domyslnie 4-8 sesji; z Telegrafem zostaw 3.
+    preflight=True: najpierw 1 tania kolumna. AUTH/SESSIONS/CONNECT/FLAG
+    -> przerywamy natychmiast (bez 49 identycznych bledow).
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -287,6 +324,32 @@ def fetch(cfg, address, logger=None, name="", paths=None,
     workers = max(1, min(workers, 6))
 
     merged, errors = {}, []
+
+    # --- preflight: 1 kolumna, 5 typow bledow krytycznych ---
+    if preflight:
+        probe_col = "access-interface"
+        try:
+            _merge_into(merged, fetch_column(cfg, address, probe_col,
+                                             logger, name))
+            paths = [p for p in paths if p != probe_col]
+        except ColumnError as exc:
+            kind = str(exc)[1:str(exc).find("]")] if str(exc).startswith("[") else "OTHER"
+            if kind in ("AUTH", "SESSIONS", "CONNECT", "FLAG"):
+                hint = {
+                    "AUTH": "haslo: GNMIC_PASSWORD / MPAGR_GNMI_PASSWORD "
+                            "lub konto grpc-mng na routerze",
+                    "SESSIONS": "limit sesji gRPC: display grpc session ; "
+                                "reset grpc session all ; zmniejsz "
+                                "gnmi.columns_workers",
+                    "CONNECT": "adres/port 57400 lub firewall",
+                    "FLAG": "twoja wersja gnmic nie zna ktorejs flagi "
+                            "(-max-msg-size? -timeout?) - sprawdz: gnmic --version",
+                }[kind]
+                if logger is not None:
+                    logger.display("err", "%s: preflight nie przeszedl [%s] - %s"
+                                   % (name, kind, hint), name)
+                raise ColumnError("preflight [%s]: aborted" % kind)
+            errors.append("%s: %s" % (probe_col, exc))
 
     def _one(column):
         try:
@@ -321,10 +384,10 @@ def fetch(cfg, address, logger=None, name="", paths=None,
                 _merge_into(merged, fetch_column(cfg, address, FLOW_GROUP,
                                                  logger, name))
                 grouped = True
-            except ColumnError:
+            except ColumnError as exc:
                 if logger is not None:
-                    logger.display("e3", "grupa %s nie przeszla -> 16 lisci"
-                                   % FLOW_GROUP, name)
+                    logger.display("e3", "grupa %s nie przeszla -> 16 lisci (%s)"
+                                   % (FLOW_GROUP, str(exc)[:120]), name)
         if not grouped:
             _drain(list(FLOW_PATHS))
 
@@ -343,7 +406,7 @@ def fetch(cfg, address, logger=None, name="", paths=None,
         logger.display("1v", "kolumny: %d userow, %d bledow (workers=%d)"
                        % (len(nodes), len(errors), workers), name)
         for item in errors[:5]:
-            logger.display("e3", "  %s" % item[:180], name)
+            logger.display("e3", "  %s" % item[:200], name)
     return nodes
 
 # ------------------------------------------------------------------ selftest

@@ -31,6 +31,12 @@ PASSWORD_RE = re.compile(r"(?i)password\s*:\s*$")
 CONFIRM_RE = re.compile(r"(?i)\[y/n\]|\(y/n\)|\(yes/no\)|are you sure|continue\?|"
                         r"proceed\?|confirm")
 
+# Lista pol dla 'accel-cmd show sessions <fields>' - mniejszy ruch niz pelne
+# "show sessions", a zawiera inbound-if (glowny interfejs, np. vlan1426).
+SESSION_FIELDS = ("ifname,inbound-if,username,calling-sid,ip,ip6,ip6-dp,"
+                  "rate-limit,state,rx-bytes-raw,tx-bytes-raw,"
+                  "rx-pkts,tx-pkts,uptime")
+
 FIELD_ALIASES = {
     "ifname": "ifname", "interface": "ifname", "if": "ifname", "intf": "ifname",
     "username": "username", "user": "username", "login": "username", "name": "username",
@@ -261,6 +267,7 @@ class AccelClient:
     def __init__(self, host, port=None, ports=None, username=None, password=None,
                  timeout=10.0, command_timeout=60.0, logger=None, name="accel"):
         self.host = host
+        self._no_inbound_if = False
         candidates = []
         if ports:
             candidates.extend(int(p) for p in ports)
@@ -396,12 +403,19 @@ class AccelClient:
                       "rate-limit,state,rx-bytes-raw,tx-bytes-raw,"
                       "rx-pkts,tx-pkts,uptime")
 
-    def show_sessions(self, verbose=False):
+    def show_sessions(self, verbose=False, fields=None):
+        """Preferuje liste pol (zawiera inbound-if).
+
+        Niektore wersje accel-ppp nie znaja 'inbound-if' - wtedy cofa sie
+        do domyslnego 'show sessions' i zapamietuje to w _no_inbound_if.
+        """
         if verbose:
             return self.command("show sessions -v")
-        out = self.command("show sessions " + SESSION_FIELDS)
-        # starsza wersja accela nie zna inbound-if -> cofnij do domyslnego
+        if self._no_inbound_if:
+            return self.command("show sessions")
+        out = self.command("show sessions " + (fields or SESSION_FIELDS))
         if "inbound-if" not in (out or "").lower():
+            self._no_inbound_if = True
             return self.command("show sessions")
         return out
 
@@ -488,11 +502,15 @@ class AccelRouter:
             with self.client() as accel:
                 if accel.port not in (None, self.port):
                     self.port = accel.port
-                rows = parse_sessions(accel.show_sessions())
+                # jesli kiedys accel nie zna inbound-if - pomijamy liste pol
+                fields = None if getattr(self, "_no_inbound_if", False) else SESSION_FIELDS
+                rows = parse_sessions(accel.show_sessions(fields=fields))
+                self._no_inbound_if = accel._no_inbound_if
         except AccelError as exc:
             self.last_error = str(exc)
             self.logger.display("err", "%s" % exc, self.name)
             raise
+
         clients = {}
         for row in rows:
             state = str(row.get("state") or "").lower()
@@ -503,7 +521,7 @@ class AccelRouter:
                 continue
             tmp = client_cls()
             tmp.iface = str(row.get("ifname") or "").lower()
-            tmp.main_iface = str(row.get("inbound_if") or "").lower()
+            tmp.main_iface = str(row.get("inbound_if") or "").lower() or tmp.iface
             tmp.username = str(row.get("username") or "").lower()
             tmp.pppoe_ip = ip
             tmp.mac = str(row.get("mac") or "").lower()

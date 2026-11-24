@@ -783,9 +783,13 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
                               % (age, max_age, len(clients)), router.name)
                     return clients
 
+            if not params:
+                reason = "brak danych w store (kolumny nie pobraly sie?)"
+            else:
+                reason = "dane starsze niz max_age (age=%ss > %ss)" % (age, max_age)
             router.logger and router.logger.display(
-                "e3", "gNMI: brak/stare dane (age=%s > %ss) -> SSH"
-                      % (age if age is not None else "?", max_age), router.name)
+                "e3", "gNMI: %s -> SSH" % reason, router.name)
+
         except Exception as exc:
             router.logger and router.logger.display(
                 "e2", "gNMI: %s -> SSH" % exc, router.name)

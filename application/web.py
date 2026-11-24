@@ -15,10 +15,15 @@ tr.hot td{background:#0d2a17;color:#7ee787}
 :root{--bg:#0f1115;--fg:#d7dbe0;--dim:#8b949e;--acc:#58a6ff;--ok:#3fb950;--err:#f85149;--warn:#d29922;--bd:#30363d;--panel:#161b22}
 *{box-sizing:border-box}
 body{margin:0;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);color:var(--fg)}
-header{display:flex;gap:10px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--bd);position:sticky;top:0;background:var(--bg);z-index:8;flex-wrap:wrap}
-header b{color:var(--acc);letter-spacing:.08em}render
-nav button{background:none;border:1px solid transparent;color:var(--dim);padding:4px 10px;cursor:pointer;border-radius:4px;font:inherit}
-nav button.on{color:var(--fg);border-color:var(--bd);background:var(--panel)}
+header{display:flex;gap:10px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--bd);
+  position:sticky;top:0;background:var(--bg);z-index:8;flex-wrap:wrap}
+header b{color:var(--acc);letter-spacing:.08em;font-size:14px}
+nav{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+nav button{background:var(--panel);border:1px solid var(--bd);color:var(--dim);
+  padding:6px 14px;cursor:pointer;border-radius:999px;font:inherit;line-height:1;
+  transition:color .15s,border-color .15s,background .15s}
+nav button:hover{color:var(--fg);border-color:var(--acc)}
+nav button.on{color:#fff;background:#1f6feb;border-color:#1f6feb;font-weight:600}
 input,select{background:#0d1117;border:1px solid var(--bd);color:var(--fg);padding:4px 8px;border-radius:4px;font:inherit}
 main{padding:14px;max-width:1680px}
 h3{color:var(--acc);margin:14px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.08em}
@@ -96,6 +101,42 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
   .grid2{grid-template-columns:1fr}
   .chart .row{grid-template-columns:minmax(0,1.2fr) 1.4fr 92px}
 }
+/* --- stats: donut + lista interfejsow + top rx/tx --- */
+.donut-wrap{display:flex;gap:16px;align-items:center}
+.donut-wrap svg{flex:0 0 140px}
+.donut-wrap .dnum{fill:var(--fg);font-size:24px;font-weight:700}
+.donut-wrap .dsub{fill:var(--dim);font-size:11px}
+.legend2{display:flex;flex-direction:column;gap:3px;font-size:12px;
+  max-height:190px;overflow:auto;flex:1;min-width:0}
+.legend2 .lg{display:grid;grid-template-columns:10px minmax(0,1fr) auto 46px;
+  gap:8px;align-items:center}
+.legend2 .lg i{width:10px;height:10px;border-radius:3px}
+.legend2 .nm{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.legend2 .vv{font-weight:600}
+.legend2 .pc{color:var(--dim);text-align:right}
+
+.trow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr) 84px;
+  gap:8px;align-items:center;margin:2px 0}
+.tname{display:flex;flex-direction:column;min-width:0}
+.tlogin{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.tip{color:var(--dim);font-size:10px}
+.tbar{background:#0d1117;border-radius:3px;height:12px;overflow:hidden}
+.tbar i{display:block;height:12px;background:#1f6feb;border-radius:3px}
+.tbar i.p{background:#8957e5}
+.tval{text-align:right;font-size:12px}
+
+.igroup{margin:10px 0 16px}
+.ihdr{display:flex;gap:10px;align-items:center;font-size:12px;margin-bottom:5px}
+.ihdr b{color:var(--acc);font-size:13px}
+.ilist{display:flex;flex-direction:column;gap:2px}
+.irow{display:grid;grid-template-columns:minmax(180px,320px) minmax(0,1fr) 56px;
+  gap:10px;align-items:center;font-size:12px}
+.irow.ifhidden{display:none}
+.iname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ibar{height:11px;background:#0d1117;border-radius:3px;overflow:hidden}
+.ibar i{display:block;height:11px;background:#0f766e;border-radius:3px}
+.icount{text-align:right;font-weight:600}
+button.tiny{padding:2px 9px;font-size:11px}
 </style></head><body>
 <header>
   <b>MPAGR</b>
@@ -285,21 +326,153 @@ function chartActions(actions){
   return html+'</div>';
 }
 
-async function drawCharts(el,stats){
-  const tables=stats.tables||[];
-  let html='<div class="grid2">';
-  if(tables[0]) html+=chartBars('Sesje per router',tables[0].rows,0,3,'g');
-  if(tables[2]) html+=chartTraffic('Top 10 RX',tables[2].rows,2,'');
-  if(tables[3]) html+=chartTraffic('Top 10 TX',tables[3].rows,2,'p');
-  if(tables[1]) html+=chartBars('Uptime sesji',tables[1].rows,0,1,'y');
-  try{ const a=await api('/actions?limit=500'); html+=chartActions(a.actions); }catch(e){}
-  el.insertAdjacentHTML('afterbegin',html+'</div>');
-    const ift = (tables||[]).find(t=>String(t.title||'').startsWith('Interfejsy'));
-  if(ift && ift.rows.length){
-    html += chartBars('Sesje per interfejs (top 12)', ift.rows, 1, 2, 'g');
-  }
+
+function parseBytes(txt){
+  if(txt===null||txt===undefined) return 0;
+  const m=String(txt).trim().match(/^([\d.,]+)\s*(B|KiB|MiB|GiB|TiB|PiB)?/i);
+  if(!m) return 0;
+  const v=parseFloat(m[1].replace(',','.'))||0;
+  const u=(m[2]||'B').toLowerCase();
+  const mult={b:1,kib:1024,mib:1024**2,gib:1024**3,tib:1024**4,pib:1024**5}[u]||1;
+  return v*mult;
+}
+function fmtBytes(v){
+  const u=['B','KiB','MiB','GiB','TiB','PiB']; let i=0; v=Number(v)||0;
+  while(v>=1024 && i<u.length-1){ v/=1024; i++; }
+  return (i? v.toFixed(1):v.toFixed(0))+' '+u[i];
+}
+function shortLogin(l, n){
+  const s=String(l||''); n=n||26;
+  if(s.length<=n) return s;
+  return s.slice(0, n-1)+'…';
+}
+const DONUT_COLORS=['#1f6feb','#238636','#8957e5','#d29922','#0ea5a5',
+                    '#db6d28','#a371f7','#3fb950','#f85149','#58a6ff',
+                    '#bc8cff','#e3b341'];
+
+function chartDonut(title, items){
+  const data=(items||[]).map(x=>({label:String(x[0]??''), value:Number(x[1])||0}))
+    .filter(x=>x.value>0).sort((a,b)=>b.value-a.value);
+  const total=data.reduce((s,x)=>s+x.value,0);
+  const R=54, C=2*Math.PI*R;
+  let off=0, arcs='';
+  data.forEach((x,i)=>{
+    const len=(x.value/(total||1))*C;
+    arcs+=`<circle r="${R}" cx="70" cy="70" fill="none"
+      stroke="${DONUT_COLORS[i%DONUT_COLORS.length]}" stroke-width="22"
+      stroke-dasharray="${len} ${C-len}" stroke-dashoffset="${-off}"
+      transform="rotate(-90 70 70)"><title>${esc(x.label)}: ${x.value}</title></circle>`;
+    off+=len;
+  });
+  const legend=data.map((x,i)=>
+    `<div class="lg"><i style="background:${DONUT_COLORS[i%DONUT_COLORS.length]}"></i>`+
+    `<span class="nm" title="${esc(x.label)}">${esc(x.label)}</span>`+
+    `<span class="vv">${x.value}</span>`+
+    `<span class="pc">${total?(x.value/total*100).toFixed(1):0}%</span></div>`).join('');
+  return `<div class="card"><h3 style="margin-top:0">${esc(title)}</h3>`+
+    `<div class="donut-wrap"><svg viewBox="0 0 140 140" width="140" height="140">${arcs}`+
+    `<text x="70" y="66" text-anchor="middle" class="dnum">${total}</text>`+
+    `<text x="70" y="84" text-anchor="middle" class="dsub">sesji</text></svg>`+
+    `<div class="legend2">${legend||'<span class="dim">brak danych</span>'}</div></div></div>`;
 }
 
+function chartTop(title, rows, labelIdx, cls){
+  // rows: [login, ip, rx|tx, other]
+  const items=(rows||[]).map(r=>({
+      login:String(r[labelIdx]??''), ip:String(r[1]??''),
+      value:parseBytes(r[2])}))
+    .filter(x=>x.value>0).sort((a,b)=>b.value-a.value);
+  const max=items.length?items[0].value:1;
+  let html=`<div class="card"><h3 style="margin-top:0">${esc(title)}</h3>`;
+  if(!items.length) html+='<p class="dim">brak danych</p>';
+  items.slice(0,10).forEach(x=>{
+    const w=Math.max(1,Math.round(x.value/max*100));
+    html+=`<div class="trow">
+      <div class="tname"><span class="tlogin" title="${esc(x.login)}">`+
+      `${esc(shortLogin(x.login,26))}</span><span class="tip">${esc(x.ip)}</span></div>`+
+      `<div class="tbar"><i class="${cls||''}" style="width:${w}%"></i></div>`+
+      `<div class="tval">${esc(fmtBytes(x.value))}</div></div>`;
+  });
+  return html+'</div>';
+}
+
+function chartIfaceGroups(rows, perPage){
+  // rows: [router, iface, sesje, rx, tx, band]
+  perPage=perPage||10;
+  const groups={};
+  (rows||[]).forEach(r=>{
+    const rn=String(r[0]??'?');
+    (groups[rn]=groups[rn]||[]).push({iface:String(r[1]??'-'), n:Number(r[2])||0});
+  });
+  const names=Object.keys(groups).sort((a,b)=>{
+    const sa=groups[a].reduce((s,x)=>s+x.n,0), sb=groups[b].reduce((s,x)=>s+x.n,0);
+    return sb-sa;
+  });
+  let html='<div class="card" style="margin-top:12px">'+
+    '<h3 style="margin-top:0">Sesje z podziałem na interfejs '+
+    '<span class="dim">(per router, top 10 + „więcej”)</span></h3>';
+  if(!names.length) return html+'<p class="dim">brak danych</p></div>';
+  names.forEach((rn,gi)=>{
+    const list=groups[rn].sort((a,b)=>b.n-a.n);
+    const total=list.reduce((s,x)=>s+x.n,0);
+    const max=list[0]?list[0].n:1;
+    const id='ifg'+gi;
+    html+=`<div class="igroup"><div class="ihdr"><b>${esc(rn)}</b>`+
+      `<span class="dim">${list.length} interfejsów · ${total} sesji</span>`+
+      (list.length>perPage
+        ?`<button class="ghost tiny" data-ifmore="${id}">więcej</button>`:'')+
+      `</div><div class="ilist" data-iflist="${id}">`;
+    list.forEach((x,i)=>{
+      const w=Math.max(1,Math.round(x.n/max*100));
+      html+=`<div class="irow${i>=perPage?' ifhidden':''}" title="${esc(x.iface)} — ${x.n} sesji">`+
+        `<span class="iname">${esc(x.iface)}</span>`+
+        `<span class="ibar"><i style="width:${w}%"></i></span>`+
+        `<span class="icount">${x.n}</span></div>`;
+    });
+    html+='</div></div>';
+  });
+  return html+'</div>';
+}
+
+function chartBuckets(title, rows, labelIdx, valueIdx, cls){
+  const items=(rows||[]).map(r=>({l:String(r[labelIdx]??''), v:Number(r[valueIdx])||0}));
+  const max=Math.max(1, ...items.map(x=>x.v));
+  let html=`<div class="card chart"><h3 style="margin-top:0">${esc(title)}</h3>`;
+  items.forEach(x=>{
+    const w=Math.max(1,Math.round(x.v/max*100));
+    html+=`<div class="row"><div class="lbl">${esc(x.l)}</div>`+
+      `<div><div class="bar ${cls||''}" style="width:${w}%"></div></div>`+
+      `<div class="val">${x.v}</div></div>`;
+  });
+  return html+'</div>';
+}
+ml+=c
+async function drawCharts(el, stats){
+  const tables=stats.tables||[];
+  const byTitle=p=>(tables.find(t=>String(t.title||'').toLowerCase()
+                                        .startsWith(p))||{}).rows||[];
+  const routers = byTitle('routery');       // [name, host, stan, sesje, last_ok, blad]
+  const ifaces  = byTitle('interfejsy');    // [router, iface, sesje, rx, tx, band]
+  const uptime  = byTitle('uptime');        // [bucket, sesje]
+  const topRx   = byTitle('top 10 rx');
+  const topTx   = byTitle('top 10 tx');
+
+  let actions=[];
+  try{ actions=(await api('/actions?limit=500')).actions||[]; }catch(e){}
+
+  const donut = chartDonut('Sesje per router',
+                           routers.map(r=>[r[0], Number(r[3])||0]));
+  const cardRx = chartTop('Top 10 RX', topRx, 0, '');
+  const cardTx = chartTop('Top 10 TX', topTx, 0, 'p');
+
+  el.insertAdjacentHTML('afterbegin',
+    `<div class="grid2">${donut}${cardRx}${cardTx}</div>`
+    + chartIfaceGroups(ifaces, 10)
+    + `<div class="grid2" style="margin-top:12px">`
+      + chartBuckets('Uptime sesji', uptime, 0, 1, 'y')
+      + chartActions(actions)
+      + `</div>`);
+}
 function methodButtons(r){
   const kind = String(r.router_kind || '').toLowerCase();
   const login = esc(r.username);
@@ -600,8 +773,16 @@ function routerOptions(){
 }
 
 const views={
-  stats: async el=>{ const d=await api('/diag/stats'); render(d,el); await drawCharts(el,d); },
-
+  stats: async el=>{
+    const d=await api('/diag/stats');
+    const tables=d.tables||[];
+    // tabele rysowane jako wykresy nie moga sie dublowac pod spodem
+    const skip=/^(routery|interfejsy|uptime|top 10)/i;
+    el.innerHTML='';
+    render({kv:d.kv, notes:d.notes, error:d.error,
+            tables:tables.filter(t=>!skip.test(String(t.title||'')))}, el);
+    await drawCharts(el,d);
+  },
    sessions: async el=>{
     el.innerHTML=`
       <form id="fsess">
@@ -1225,13 +1406,23 @@ function switchView(name){
   });
 }
 
-document.addEventListener('click',async ev=>{
-  const zoom=ev.target.closest?ev.target.closest('#zoom button'):null;
-  if(zoom){
-    document.querySelectorAll('#zoom button').forEach(b=>b.classList.remove('sel'));
-    zoom.classList.add('sel');
-    if($('#d')) $('#d').value=zoom.dataset.d;
-    runTimeline(null); return;
+document.addEventListener('click', async ev=>{
+  const more=ev.target.closest?ev.target.closest('[data-ifmore]'):null;
+  if(more){
+    const list=document.querySelector('[data-iflist="'+more.dataset.ifmore+'"]');
+    if(list){
+      const hidden=list.querySelectorAll('.ifhidden');
+      if(hidden.length){                       // rozwin
+        hidden.forEach(r=>r.classList.remove('ifhidden'));
+        more.textContent='mniej';
+      }else{                                   // zwin do 10
+        Array.from(list.children).forEach((r,i)=>{
+          if(i>=10) r.classList.add('ifhidden');
+        });
+        more.textContent='więcej';
+      }
+    }
+    return;
   }
   const bar=ev.target.closest?ev.target.closest('.bar2'):null;
   if(bar&&bar.dataset.info){
