@@ -290,7 +290,6 @@ function chartTraffic(title,rows,valueIndex,colorClass){
   return html+'</div>';
 }
 
-/* Akcje 24 h
 
 /* Akcje 24 h - czytelna lista godzin z liczba akcji (ok/err) */
 function chartActions(actions){
@@ -446,7 +445,6 @@ function chartBuckets(title, rows, labelIdx, valueIdx, cls){
   });
   return html+'</div>';
 }
-ml+=c
 async function drawCharts(el, stats){
   const tables=stats.tables||[];
   const byTitle=p=>(tables.find(t=>String(t.title||'').toLowerCase()
