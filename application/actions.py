@@ -8,18 +8,27 @@ Zasady:
   * huawei (kind=huawei): CoA/DM przez RADIUS (albo SSH cut, gdy jawnie
     wybrano). Acct-Session-Id brane najpierw z cache routera, awaryjnie
     z radacct (robi to RadiusControl.resolve()).
-  * router w trybie "monitor": nic nie wysyłamy - tylko log procesu.
-  * "skipped" i "reported" NIE trafiają do ActionLog (czysty /actions).
+  * router w trybie "monitor": nic nie wysylamy - tylko log procesu.
+  * "skipped" i "reported" NIE trafiaja do ActionLog (czysty /actions).
 
-Poprawki (v30):
-  * dead session: po NAK 503/201 sesja jest oznaczana na dead_session_ttl
-    (domyslnie 30 min) - koniec z powtarzaniem CoA co 2 minuty
-  * error backoff: inne bledy (timeout itp.) tez chwilowo wstrzymuja retry
-    (error_retry_ttl, domyslnie 300 s)
-  * dedupe + 1:1 mapowanie wynikow (kolejnosc jak w diff.actions)
+Liczniki (v31):
+  * ActionExecutor.reset_counters()  - wolane na poczatku kazdego cyklu
+    w PPP.poll_once(); zeruje liczniki biezacego cyklu.
+  * ActionExecutor.counters          - dict-podobny (_Counters) z dostepem
+    przez atrybut: counters["coa"] == counters.coa
+  * aliasy: executor.coa / .disconnect / .terminate / .skipped / .ok /
+    .error / .errors / .reported / .total - zawsze int (0 gdy brak)
+  * ActionExecutor.counters_snapshot() / stats() / summary() - gotowe do
+    logu i do /status.
+
+Poprawki (v30) zachowane:
+  * dead session: NAK 503/201 blokuje powtorki na dead_session_ttl (30 min)
+  * error backoff: inne bledy wstrzymuja retry na error_retry_ttl (5 min)
+  * dedupe + dokladnie 1:1 mapowanie wynikow (kolejnosc jak diff.actions)
 """
 from __future__ import annotations
 
+import threading
 import time
 
 from .client import extract_session_id
@@ -31,8 +40,51 @@ MONITOR = "monitor"
 DEAD_MARKERS = ("503", "201", "session context not found",
                 "residual session context", "dead session")
 
+KINDS = ("coa", "disconnect", "terminate")
+STATUSES = ("ok", "error", "skipped", "reported")
+
+
+# ------------------------------------------------------------------ liczniki
+class _Counters(dict):
+    """dict z dostepem przez atrybut; brak klucza => 0 (bez KeyError)."""
+
+    def __init__(self):
+        super().__init__({name: 0 for name in KINDS + STATUSES + ("total",)})
+        self._lock = threading.RLock()
+
+    # --- atrybuty
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return int(self.get(name, 0))
+
+    def __setattr__(self, name, value):
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+        else:
+            self[name] = int(value or 0)
+
+    # --- operacje
+    def incr(self, name, amount=1):
+        with self._lock:
+            self[name] = int(self.get(name, 0)) + int(amount)
+            return self[name]
+
+    def reset(self):
+        with self._lock:
+            for key in list(self.keys()):
+                self[key] = 0
+        return self
+
+    def snapshot(self):
+        with self._lock:
+            return {key: int(value) for key, value in self.items()}
+
 
 class ActionExecutor:
+    # nazwy, ktore ActionExecutor udostepnia jako atrybuty (aliasy licznikow)
+    PROPERTIES = KINDS + STATUSES + ("total",)
+
     def __init__(self, config, logger=None, radius=None, state=None,
                  action_log=None, routers=None, cache=None):
         self.config = config or {}
@@ -51,6 +103,71 @@ class ActionExecutor:
             "max_per_loop", 100))
         self.default_method = str((cfg.get("disconnect") or {}).get("method")
                                   or "auto").lower()
+
+        # liczniki biezacego cyklu (reset_counters() na starcie poll_once)
+        self.counters = _Counters()
+        self.last_error = None
+        self.last_action_at = None
+
+    # ------------------------------------------------------------------ liczniki API
+    def reset_counters(self):
+        """Zeruje liczniki cyklu. Zwraca self (wygodne: ex.reset_counters())."""
+        self.counters.reset()
+        self.last_error = None
+        return self
+
+    # stara/alternatywna nazwa - niektore moduly wolaja reset_stats()
+    reset_stats = reset_counters
+
+    def counters_snapshot(self):
+        return self.counters.snapshot()
+
+    def stats(self):
+        data = self.counters.snapshot()
+        data["last_action_at"] = self.last_action_at
+        data["last_error"] = self.last_error
+        data["dry_run"] = self.dry_run
+        data["cooldown"] = self.cooldown
+        data["dead_session_ttl"] = self.dead_ttl
+        return data
+
+    def summary(self):
+        """'coa=1 disconnect=4 terminate=0 skipped=7 error=1' - do logu."""
+        data = self.counters.snapshot()
+        parts = ["%s=%d" % (name, data.get(name, 0)) for name in KINDS]
+        parts.append("skipped=%d" % data.get("skipped", 0))
+        parts.append("error=%d" % data.get("error", 0))
+        if data.get("reported"):
+            parts.append("reported=%d" % data["reported"])
+        return " ".join(parts)
+
+    def __getattr__(self, name):
+        """executor.coa / .skipped / .errors / .total -> int (0 gdy brak).
+
+        Tylko nazwy licznikow; reszta zachowuje sie normalnie (AttributeError),
+        zeby nie maskowac literowek w kodzie.
+        """
+        counters = self.__dict__.get("counters")
+        if counters is not None:
+            if name in ActionExecutor.PROPERTIES:
+                return int(counters.get(name, 0))
+            if name == "errors":            # czesty alias
+                return int(counters.get("error", 0))
+        raise AttributeError(name)
+
+    def _count(self, record):
+        kind = str(record.get("kind") or "").lower()
+        status = str(record.get("status") or "").lower()
+        self.counters.incr("total")
+        if kind in KINDS:
+            self.counters.incr(kind)
+        if status in STATUSES:
+            self.counters.incr(status)
+        if status == "error" and record.get("error"):
+            self.last_error = str(record["error"])[:300]
+        if status in ("ok", "error"):
+            self.last_action_at = time.time()
+        return record
 
     # ------------------------------------------------------------------ router
     def _router(self, name):
@@ -92,8 +209,8 @@ class ActionExecutor:
     @staticmethod
     def _cooldown_key(action):
         return "cooldown:%s:%s:%s" % (action.kind,
-                                      str(action.router or "-").lower(),
-                                      str(action.ip or "").lower())
+                                     str(action.router or "-").lower(),
+                                     str(action.ip or "").lower())
 
     @staticmethod
     def _retry_key(action):
@@ -205,7 +322,7 @@ class ActionExecutor:
                    action.down, action.up)
 
             if key in seen:
-                results[index] = {
+                record = {
                     **action.to_dict(),
                     "status": "skipped",
                     "reason": "duplikat w tym samym cyklu",
@@ -213,6 +330,8 @@ class ActionExecutor:
                     "router": router_name,
                     "duration_ms": 0,
                 }
+                self._count(record)
+                results[index] = record
                 continue
             seen[key] = index
 
@@ -232,15 +351,17 @@ class ActionExecutor:
                 rejected = items[max(0, budget):]
                 items = items[: max(0, budget)]
                 for index, action in rejected:
-                    results[index] = {
+                    record = {
                         **action.to_dict(),
                         "status": "skipped",
                         "reason": "max_per_loop limit",
                         "method": self._resolve_method(action, group["router"],
-                                                       method),
+                                                      method),
                         "router": group["name"],
                         "duration_ms": 0,
                     }
+                    self._count(record)
+                    results[index] = record
                 if rejected:
                     self.logger.display(
                         "e1", "obcinam akcje do limitu max_per_loop=%s"
@@ -307,6 +428,7 @@ class ActionExecutor:
 
     # ------------------------------------------------------------------ grupa
     def _run_group(self, router, actions, force=False, method=None):
+        """Wykonuje akcje i LICZY je (kazdy record przechodzi przez _count)."""
         if not actions:
             return []
 
@@ -348,6 +470,7 @@ class ActionExecutor:
                         "e1", "DRY-RUN %s %s@%s router=%s -> %s"
                         % (action.kind, action.username, action.ip,
                            router_name or "-", record["would"]), "ACTION")
+                self._count(record)
                 records.append(record)
             return records
 
@@ -355,10 +478,12 @@ class ActionExecutor:
         if router_kind == "accel":
             if router is None:
                 for action in actions:
-                    records.append({**action.to_dict(), "status": "error",
-                                    "method": "telnet", "router": router_name,
-                                    "error": "brak routera accel w puli",
-                                    "duration_ms": 0})
+                    record = {**action.to_dict(), "status": "error",
+                              "method": "telnet", "router": router_name,
+                              "error": "brak routera accel w puli",
+                              "duration_ms": 0}
+                    self._count(record)
+                    records.append(record)
                 return records
 
             eligible, sessions = [], []
@@ -374,6 +499,7 @@ class ActionExecutor:
                     self.logger.display(
                         "2v", "terminate %s@%s: pomijam (%s)"
                         % (action.username, action.ip, reason), "ACTION")
+                    self._count(record)
                     records.append(record)
                     continue
                 eligible.append(action)
@@ -418,6 +544,7 @@ class ActionExecutor:
                 elif record.get("status") == "error":
                     self._mark_retry(action)
 
+                self._count(record)
                 self._store(record)
                 records.append(record)
             return records
@@ -440,6 +567,7 @@ class ActionExecutor:
                     "2v", "%s %s@%s: pomijam (%s)"
                     % (action.kind, action.username, action.ip, reason),
                     "ACTION")
+                self._count(record)
                 records.append(record)
                 continue
 
@@ -501,6 +629,7 @@ class ActionExecutor:
                 self.logger.display("e2", "  blad: %s" % record["error"],
                                     "ACTION")
 
+            self._count(record)
             self._store(record)
             records.append(record)
 
