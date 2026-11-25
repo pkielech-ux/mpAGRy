@@ -488,8 +488,25 @@ class TelemetryAccessUsers(dict):
             out.extend(self.duplicates.get(params.get("User name"), []))
         return out
 
+# ------------------------------------------------------------------ bezpieczne liczby
+def _as_float(value, default=0.0):
+    """Cokolwiek dostaniemy (None, funkcja, '12.5', 12) -> float z defaultem.
+
+    Zabezpiecza arytmetyke czasu: jesli przez pomylke w atrybucie znajdzie sie
+    funkcja (np. 'started_at = time.time' bez nawiasow), nie wywalimy
+    'bad operand type for unary -: function'.
+    """
+    if callable(value):
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
 
 class TelemetryStore:
+    """Cache telemetrii gNMI: per router -> {klucz: (params, seen, router)}."""
+
     def __init__(self, expire_factor=2.5, min_expire=120.0):
         self._lock = threading.RLock()
         self.expire_factor = float(expire_factor)
@@ -499,10 +516,43 @@ class TelemetryStore:
         self._interval = {}
         self._polling = {}
         self._duration = {}
-        self.started_at = time.time()
-        self.first_ingest = {}
+        self.started_at = time.time()      # liczba, nie funkcja
+        self.first_ingest = {}             # router -> ts pierwszego zapisu
 
-        # ---------------------------------------------------------- stan odczytu
+    # ---------------------------------------------------------- konfiguracja
+    def set_interval(self, router, seconds):
+        with self._lock:
+            self._interval[router] = max(10.0, _as_float(seconds, 300.0))
+
+    def interval(self, router):
+        with self._lock:
+            value = self._interval.get(router)
+        return max(10.0, _as_float(value, 300.0))
+
+    def expire_after(self, router):
+        return max(self.min_expire, self.interval(router) * self.expire_factor)
+
+    def max_age(self, router, base=900.0):
+        """Adaptacyjny limit wieku telemetrii (age liczymy od ostatniego ingestu).
+
+        Bez tego duze routery (cykl 350-500 s) wypadaly na fallback SSH przy
+        kazdym obrocie, podwojnie obciazajac CPU routera.
+        """
+        interval = self.interval(router)
+        duration = self.duration(router)
+        return max(_as_float(base, 900.0), interval * 2.5,
+                   _as_float(duration, 0.0) * 3.0, 600.0)
+
+    def warmup_left(self, router, warmup_seconds=900.0):
+        """Ile sekund warmupu zostalo (0 = po warmupie albo juz jest ingest)."""
+        with self._lock:
+            if router in self.first_ingest:
+                return 0.0
+            start = _as_float(self.started_at, time.time())
+        elapsed = max(0.0, time.time() - start)
+        return max(0.0, _as_float(warmup_seconds, 900.0) - elapsed)
+
+    # ---------------------------------------------------------- stan odczytu
     def begin_poll(self, router):
         with self._lock:
             self._polling[router] = time.time()
@@ -511,7 +561,7 @@ class TelemetryStore:
         with self._lock:
             self._polling.pop(router, None)
             if duration is not None:
-                self._duration[router] = float(duration)
+                self._duration[router] = _as_float(duration, 0.0)
 
     def busy(self, router):
         with self._lock:
@@ -519,41 +569,18 @@ class TelemetryStore:
 
     def duration(self, router):
         with self._lock:
-            return self._duration.get(router)
+            value = self._duration.get(router)
+        return None if value is None else _as_float(value, 0.0)
 
-    def interval(self, router):
-        return self._interval.get(router)
-
-    def max_age(self, router, base=900.0):
-        """Adaptacyjny limit wieku telemetrii.
-
-        age liczymy od OSTATNIEGO udanego ingestu, wiec w trakcie dlugiego
-        odczytu rosnie o jego czas. Bez tego duze routery (AGR35 ~450 s/cykl)
-        ciagle wypadaly na fallback SSH i podwojnie obciazaly CPU.
-        """
-        interval = float(self._interval.get(router) or 300.0)
-        duration = float(self._duration.get(router) or 0.0)
-        return max(float(base or 0.0), interval * 2.5, duration * 3.0, 600.0)
-
-    def set_interval(self, router, seconds):
-        self._interval[router] = max(10.0, float(seconds or 300))
-
-    def expire_after(self, router):
-        return max(self.min_expire, self._interval.get(router, 300.0)
-                   * self.expire_factor)
-
+    # ---------------------------------------------------------- zapis
     def ingest_params(self, router, params_list, source="gnmi"):
-
-        if router not in self.first_ingest:
-            self.first_ingest[router] = now
-
         if not router:
             return 0
-        now = time.time()
+        now = time.time()                       # PRZED uzyciem w first_ingest
         added = 0
         with self._lock:
             bucket = self._routers.setdefault(router, {})
-            for params in params_list or []:
+            for params in (params_list or []):
                 if not isinstance(params, dict):
                     continue
                 name = str(params.get("User name") or "").strip().lower()
@@ -563,14 +590,18 @@ class TelemetryStore:
                 if key not in bucket:
                     added += 1
                 bucket[key] = (params, now, router)
+
             meta = self._meta.setdefault(router, {
                 "notifications": 0, "errors": 0, "last_error": None,
                 "last_ingest": None, "last_ingest_size": 0, "source": source,
             })
-            meta["notifications"] += 1
+            meta["notifications"] = int(meta.get("notifications") or 0) + 1
             meta["last_ingest"] = now
             meta["last_ingest_size"] = len(params_list or [])
             meta["source"] = source
+
+            if router not in self.first_ingest:
+                self.first_ingest[router] = now
         return added
 
     def ingest_payload(self, router, payload, source="gnmi"):
@@ -588,19 +619,21 @@ class TelemetryStore:
             meta["errors"] = int(meta.get("errors") or 0) + 1
             meta["last_error"] = str(message)[:300]
 
+    # ---------------------------------------------------------- odczyt
     def _live(self, router):
         expire = self.expire_after(router)
         now = time.time()
         with self._lock:
             bucket = self._routers.get(router) or {}
-            for key in [k for k, (_, seen, _) in bucket.items()
-                        if (now - seen) > expire]:
+            for key in [k for k, item in bucket.items()
+                        if (now - _as_float(item[1], 0.0)) > expire]:
                 bucket.pop(key, None)
             return list(bucket.values())
 
     def users(self, router, require_pppoe=True):
         rows = self._live(router)
         result = TelemetryAccessUsers("gnmi", router)
+
         known_type = any(params.get("User access type") for params, _, _ in rows)
         for params, _, _ in rows:
             if require_pppoe and known_type:
@@ -614,11 +647,12 @@ class TelemetryStore:
                 result.duplicates.setdefault(name, []).append(params)
             else:
                 result[name] = params
+
         meta = self._meta.get(router) or {}
         result.updated_at = meta.get("last_ingest")
-        result.notifications = meta.get("notifications") or 0
+        result.notifications = int(meta.get("notifications") or 0)
         if not result.updated_at:
-            seen = [s for _, s, _ in rows]
+            seen = [_as_float(s, 0.0) for _, s, _ in rows]
             result.updated_at = max(seen) if seen else None
         return result
 
@@ -627,8 +661,10 @@ class TelemetryStore:
 
     def age(self, router):
         meta = self._meta.get(router) or {}
-        return None if not meta.get("last_ingest") else \
-            round(time.time() - meta["last_ingest"], 1)
+        last = meta.get("last_ingest")
+        if not last:
+            return None
+        return round(max(0.0, time.time() - _as_float(last, 0.0)), 1)
 
     def status(self):
         with self._lock:
@@ -636,11 +672,15 @@ class TelemetryStore:
             for router, bucket in self._routers.items():
                 expire = self.expire_after(router)
                 meta = dict(self._meta.get(router) or {})
-                meta["users"] = sum(1 for _, seen, _ in bucket.values()
-                                    if (now - seen) <= expire)
+                meta["users"] = sum(
+                    1 for _, seen, _ in bucket.values()
+                    if (now - _as_float(seen, 0.0)) <= expire)
                 meta["stored"] = len(bucket)
                 meta["age"] = self.age(router)
                 meta["expire_after"] = expire
+                meta["busy"] = router in self._polling
+                meta["duration"] = self.duration(router)
+                meta["warmup_left"] = round(self.warmup_left(router), 1)
                 out[router] = meta
             return out
 
@@ -648,6 +688,9 @@ class TelemetryStore:
         with self._lock:
             self._routers.pop(router, None)
             self._meta.pop(router, None)
+            self._polling.pop(router, None)
+            self._duration.pop(router, None)
+            self.first_ingest.pop(router, None)
 
 
 STORE = TelemetryStore()
@@ -725,7 +768,7 @@ class GnmiRouter(threading.Thread):
         return wait
 
     def _run_columns(self):
-        """Petla: kolumny access-table -> TelemetryStore (adaptive)."""
+        """Petla: kolumny access-table -> TelemetryStore (adaptacyjnie)."""
         import time as _time
         try:
             from . import gnmi_columns
@@ -736,8 +779,9 @@ class GnmiRouter(threading.Thread):
 
         interval = max(60.0, interval_seconds(self.sample_interval, 300))
         workers = int(self.cfg.get("columns_workers", 1) or 1)
-        self.log("1v", "gNMI columns start (%s, co %.0fs, workers=%d)"
-                 % (self.address, interval, workers))
+        batch = int(self.cfg.get("columns_batch", 1) or 1)
+        self.log("1v", "gNMI columns start (%s, co %.0fs, workers=%d, batch=%d)"
+                 % (self.address, interval, workers, batch))
 
         wait = min(30.0, interval)
         cycle = 0
@@ -745,6 +789,7 @@ class GnmiRouter(threading.Thread):
             started = _time.time()
             cycle += 1
             params_list = []
+
             self.store.begin_poll(self.router)
             try:
                 nodes = gnmi_columns.fetch(
@@ -752,11 +797,12 @@ class GnmiRouter(threading.Thread):
                     paths=self.cfg.get("columns") or None,
                     with_qos=bool(self.cfg.get("columns_qos", True)),
                     with_flow=bool(self.cfg.get("columns_flow", True)),
-                    batch_size=int(self.cfg.get("columns_batch", 1) or 1),
+                    batch_size=batch,
                     cycle=cycle,
                 )
                 params_list = [to_params(node) for node in nodes]
                 params_list = [p for p in params_list if p.get("User name")]
+
                 if params_list:
                     self.store.ingest_params(self.router, params_list,
                                              source="gnmi-columns")
@@ -770,21 +816,22 @@ class GnmiRouter(threading.Thread):
                 self.store.mark_error(self.router, exc)
                 self.last_error = str(exc)
                 self.log("e2", "kolumny: %s" % exc)
+
             duration = _time.time() - started
             self.store.end_poll(self.router, duration)
 
             if params_list:
                 wait = max(interval, duration * 1.2)
-                self.log("1v", "kolumny: %d userow w %.1fs (w cache: %d), "
-                               "nastepny odczyt za %.0fs"
+                self.log("1v", "gNMI done: %d userow w %.1fs (w cache: %d) "
+                               "- nastepny odczyt za %.0fs"
                          % (len(params_list), duration,
                             len(self.store.users(self.router)), wait))
             else:
                 wait = self._next_backoff()
-                self.log("e1", "kolumny: bez danych (%.1fs) - ponowie za %.0fs"
+                self.log("e1", "gNMI done: bez danych (%.1fs) - ponowie za %.0fs"
                          % (duration, wait))
-            self._stop.wait(wait)
 
+            self._stop.wait(wait)
 
     def run(self):
         if self.mode == "columns":

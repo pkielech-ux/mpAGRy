@@ -951,21 +951,24 @@ class RouterPool:
 
     def collect(self, client_cls=ClientPPPoE, ip6_network=None, only=None,
                 force=False):
+        """Sesje ze wszystkich routerow; bledy per router, nie globalnie."""
         clients, failed, skipped = {}, [], []
         now = time.time()
+
         for router in self.routers:
             if only and router.name not in only:
                 continue
+
             due = True
             if not force:
                 checker = getattr(router, "due", None)
                 if callable(checker):
                     due = checker(now)
             if not due:
-                cached = self._last.get(router.name) or {}
-                clients.update(cached)
+                clients.update(self._last.get(router.name) or {})
                 skipped.append(router.name)
                 continue
+
             try:
                 part = router.read_clients(client_cls, ip6_network)
                 for client in part.values():
@@ -976,27 +979,38 @@ class RouterPool:
                     client.src = getattr(router, "kind", "huawei")
                 self._last[router.name] = part
                 clients.update(part)
+
                 src = getattr(router, "last_source", None) or "-"
-                self.logger.display("2v", "%s sesji PPPoE [%s/%s/%s -> %s]"
-                                    % (len(part), getattr(router, "group", "-"),
-                                       getattr(router, "mode", "-"),
-                                       getattr(router, "fetch_mode", "-"), src),
-                                    router.name)
+                self.logger.display(
+                    "2v", "%s sesji PPPoE [%s/%s/%s -> %s]"
+                    % (len(part), getattr(router, "group", "-"),
+                       getattr(router, "mode", "-"),
+                       getattr(router, "fetch_mode", "-"), src),
+                    router.name)
             except Exception as exc:
-                failed.append(router.name)
                 router.last_error = str(exc)
-                self.logger.display("err", "odczyt sesji: %s" % exc, router.name)
-                cached = self._last.get(router.name) or {}
-                clients.update(cached)
-                if getattr(router, "kind", "") == "huawei":
-                    try:
-                        router.close()
-                    except Exception:
-                        pass
+                clients.update(self._last.get(router.name) or {})
+
+                if getattr(router, "config_error", None):
+                    # zla konfiguracja (np. accel bez host) - nie blokuje akcji
+                    skipped.append(router.name)
+                    self.logger.display("e1", "konfiguracja: %s" % exc,
+                                        router.name)
+                else:
+                    failed.append(router.name)
+                    self.logger.display("err", "odczyt sesji: %s" % exc,
+                                        router.name)
+                    if getattr(router, "kind", "") == "huawei":
+                        try:
+                            router.close()
+                        except Exception:
+                            pass
+
         if skipped:
-            self.logger.display("2v", "routery pominięte w tym cyklu: %s"
+            self.logger.display("2v", "routery pominiete w tym cyklu: %s"
                                 % ", ".join(skipped), "ROUTER")
         return clients, failed
+
 
     def poll_all(self, client_cls=ClientPPPoE, ip6_network=None):
         return self.collect(client_cls, ip6_network, force=True)

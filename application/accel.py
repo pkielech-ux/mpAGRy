@@ -459,63 +459,106 @@ class AccelRouter:
         self.name = name
         self.cfg = cfg or {}
         self.logger = logger or Logger()
+
         number = self.cfg.get("number")
-        host = self.cfg.get("host")
+        try:
+            number = int(number) if number is not None else None
+        except (TypeError, ValueError):
+            number = None
+
+        host = str(self.cfg.get("host") or "").strip()
+
+        # fallback: numer z nazwy routera (agr30 -> 30) + accel.host_template
+        if not host and number is None:
+            match = re.search(r"(\d+)\s*$", str(name or ""))
+            if match:
+                number = int(match.group(1))
+
         if not host and number is not None:
-            template = self.cfg.get("host_template") or "172.31.8.%s"
-            host = template % number
-        self.host = host or name
+            template = str(self.cfg.get("host_template")
+                           or self.cfg.get("template") or "172.31.8.%s")
+            try:
+                host = template % number
+            except (TypeError, ValueError):
+                host = ""
+
+        self.host = host
+        self.number = number
+
         ports = self.cfg.get("ports")
         self.ports = [int(p) for p in ports] if ports else list(DEFAULT_PORTS)
         port = self.cfg.get("port")
         if port:
-            self.ports = [int(port)] + [p for p in self.ports if p != int(port)]
+            try:
+                self.ports = [int(port)] + [p for p in self.ports
+                                            if p != int(port)]
+            except (TypeError, ValueError):
+                pass
         self.port = self.ports[0]
+
         self.username = self.cfg.get("username") or None
         self.password = self.cfg.get("password") or None
         self.timeout = float(self.cfg.get("timeout", 10))
         self.command_timeout = float(self.cfg.get("command_timeout", 60))
         self.group = str(self.cfg.get("group") or "default").lower()
-        self.number = number
         self.mode = str(self.cfg.get("mode") or "monitor").lower()
         self.terminate_prefer = str(self.cfg.get("terminate_prefer") or "ifname")
         self.max_batch = int(self.cfg.get("max_batch", 5000))
         self.raw_exclude = set(self.cfg.get("raw_exclude") or ())
         self.poll_interval = int(self.cfg.get("poll_interval") or 0)
+
         self.last_poll = 0.0
         self.last_ok = None
         self.last_error = None
+        self.last_source = None
+        self.config_error = None
+
+        if not self.host:
+            self.config_error = ('brak "host" (dodaj host albo number przy '
+                                 'accel.host_template - np. 172.31.8.%s)')
+            self.mode = "monitor"
+            if self.logger is not None:
+                self.logger.display("e1", "%s: %s" % (name, self.config_error),
+                                    "ROUTER")
+
+    # -------------------------------------------------------------- dostep
+    @property
+    def fetch_mode(self):
+        return "telnet"
 
     @property
     def enforce(self):
         return self.mode != "monitor"
 
     def due(self, now=None):
-        """Czy teraz odpytywac router (monitor moze miec dluzszy interwal)."""
         if self.poll_interval <= 0:
             return True
         now = time.time() if now is None else float(now)
         return (now - (self.last_poll or 0.0)) >= self.poll_interval
 
     def __repr__(self):
-        return "<AccelRouter %s %s:%s %s/%s>" % (self.name, self.host, self.port,
-                                                 self.group, self.mode)
+        return "<AccelRouter %s %s:%s %s/%s>" % (self.name, self.host or "-",
+                                                 self.port, self.group, self.mode)
 
     def client(self):
-        return AccelClient(self.host, None, self.ports, self.username, self.password,
-                           self.timeout, self.command_timeout, self.logger, self.name)
+        if not self.host:
+            raise AccelError("%s: pusty host accel (%s)"
+                             % (self.name, self.config_error or "brak konfiguracji"))
+        return AccelClient(self.host, None, self.ports, self.username,
+                           self.password, self.timeout, self.command_timeout,
+                           self.logger, self.name)
 
     # ------------------------------------------------ odczyt
     def read_clients(self, client_cls=ClientPPPoE, ip6_network=None):
+        if self.config_error:
+            raise RuntimeError("%s: %s" % (self.name, self.config_error))
+
         ip6_network = ip6_network or norm6
         try:
             with self.client() as accel:
                 if accel.port not in (None, self.port):
                     self.port = accel.port
-                # jesli kiedys accel nie zna inbound-if - pomijamy liste pol
-                fields = None if getattr(self, "_no_inbound_if", False) else SESSION_FIELDS
-                rows = parse_sessions(accel.show_sessions(fields=fields))
-                self._no_inbound_if = accel._no_inbound_if
+                rows = parse_sessions(accel.show_sessions())
         except AccelError as exc:
             self.last_error = str(exc)
             self.logger.display("err", "%s" % exc, self.name)
@@ -529,9 +572,9 @@ class AccelRouter:
             ip = norm4(row.get("ip"))
             if not ip:
                 continue
+
             tmp = client_cls()
             tmp.iface = str(row.get("ifname") or "").lower()
-            tmp.main_iface = str(row.get("inbound_if") or "").lower() or tmp.iface
             tmp.username = str(row.get("username") or "").lower()
             tmp.pppoe_ip = ip
             tmp.mac = str(row.get("mac") or "").lower()
@@ -540,31 +583,52 @@ class AccelRouter:
             tmp.band = parse_rate(row.get("band"))
             tmp.state = state or "active"
             tmp.started = tmp.band != "64/64"
-            # liczniki: *-raw maja priorytet
             tmp.rx_bytes = _raw_counter(row, "rx_bytes_raw", "rx_bytes")
             tmp.tx_bytes = _raw_counter(row, "tx_bytes_raw", "tx_bytes")
             tmp.rx_pkts = _number(row.get("rx_pkts"))
             tmp.tx_pkts = _number(row.get("tx_pkts"))
-            tmp.uptime = parse_uptime(row.get("uptime"))       # ZAWSZE sekundy
+            tmp.uptime = parse_uptime(row.get("uptime"))
             tmp.router = self.name
             tmp.router_kind = self.kind
             tmp.router_group = self.group
             tmp.router_mode = self.mode
             tmp.src = self.name
+
             raw = dict(row)
             raw["_router"] = self.name
             raw["_port"] = self.port
             raw["_uptime_seconds"] = tmp.uptime
             raw["_collected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            tmp.raw = {k: v for k, v in raw.items() if k not in self.raw_exclude}
+            tmp.raw = {k: v for k, v in raw.items()
+                       if k not in self.raw_exclude}
             tmp.collected_at = time.time()
+
             clients[tmp.pppoe_ip] = tmp
+
         self.last_ok = time.time()
         self.last_poll = time.time()
         self.last_error = None
+        self.last_source = "telnet"
         return clients
 
-    # ------------------------------------------------ rozlaczanie
+    # ------------------------------------------------ status
+    def status(self):
+        return {"name": self.name, "host": self.host, "port": self.port,
+                "kind": self.kind, "group": self.group, "mode": self.mode,
+                "enforce": self.enforce,
+                "fetch_mode": "telnet",
+                "alive": self.last_error is None and self.last_ok is not None,
+                "last_ok": self.last_ok, "last_error": self.last_error,
+                "last_source": self.last_source,
+                "config_error": self.config_error,
+                "poll_interval": self.poll_interval,
+                "last_poll": self.last_poll}
+
+    def close(self):
+        return None
+    def __repr__(self):
+        return "<AccelRouter %s %s:%s %s/%s>" % (self.name, self.host, self.port,
+                                                 self.group, self.mode)
     def terminate_batch(self, sessions, reason=""):
         sessions = list(sessions or [])[: self.max_batch]
         results = []
@@ -630,15 +694,6 @@ class AccelRouter:
     def cut_access_user(self, username, command=None):
         results = self.terminate_batch([{"username": username}], reason="cut")
         return results[0] if results else {"status": "error", "error": "brak sesji"}
-
-    def status(self):
-        return {"name": self.name, "host": self.host, "port": self.port,
-                "kind": self.kind, "group": self.group, "mode": self.mode,
-                "enforce": self.enforce,
-                "alive": self.last_error is None and self.last_ok is not None,
-                "last_ok": self.last_ok, "last_error": self.last_error,
-                "poll_interval": self.poll_interval,
-                "last_poll": self.last_poll}
 
     def close(self):
         return None
