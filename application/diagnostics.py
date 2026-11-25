@@ -348,125 +348,104 @@ class Diagnostics:
                 row["duration"] = "-"
         return rows
 
-    # ------------------------------------------------------------ pppoe stats
     def stats(self):
-        sessions = [s for s in self._sessions().values()
-                    if isinstance(s, dict)]
-        clients = [self._to_client(s) for s in sessions]
+        clients = [self._to_client(s) for s in self._sessions().values()
+                   if isinstance(s, dict)]
+        per_router, per_iface, bands, states = {}, {}, {}, {}
+        iface_bars = {}
 
-        # --- per router
-        per_router, sources = {}, {}
         for client in clients:
-            name = client.router or "?"
-            per_router[name] = per_router.get(name, 0) + 1
-            src = str(client.src or client.router_kind or "?").lower()
-            sources[src] = sources.get(src, 0) + 1
+            router_name = client.router or "?"
+            per_router[router_name] = per_router.get(router_name, 0) + 1
+            group = client.group_iface or "-"
+            key = (router_name, group)
+            iface_bars[key] = iface_bars.get(key, 0) + 1
+            bands[client.band or "brak"] = bands.get(client.band or "brak", 0) + 1
+            states[client.state or "?"] = states.get(client.state or "?", 0) + 1
 
         router_rows, total = [], 0
         for info in self.routers():
-            count = per_router.get(info.get("name"), 0)
+            count = per_router.get(info["name"], 0)
             total += count
             router_rows.append([
-                info.get("name"),
-                "%s:%s" % (info.get("host") or "-", info.get("port") or "-"),
-                "UP" if info.get("alive") else "DOWN",
-                count,
-                time.strftime("%H:%M:%S",
-                              time.localtime(info["last_ok"]))
+                info["name"], "%s:%s" % (info["host"], info["port"]),
+                "UP" if info["alive"] else "DOWN", count,
+                time.strftime("%H:%M:%S", time.localtime(info["last_ok"]))
                 if info.get("last_ok") else "-",
                 _short(info.get("last_error") or "", 60)])
 
-        # --- per interfejs (accel: inbound_if = vlanXXXX, NE: iface)
-        iface_map = {}
-        for client in clients:
-            kind = str(client.router_kind or client.src or "").lower()
-            iface = (client.inbound_if if kind == "accel" else None) \
-                or client.iface or "-"
-            key = (client.router or "?", str(iface).lower())
-            bucket = iface_map.setdefault(key, {"n": 0, "rx": 0, "tx": 0})
-            bucket["n"] += 1
-            bucket["rx"] += int(client.rx_bytes or 0)
-            bucket["tx"] += int(client.tx_bytes or 0)
-
         iface_rows = []
-        for (router_name, iface), data in iface_map.items():
-            iface_rows.append([router_name, iface, data["n"],
-                               human_bytes(data["rx"]), human_bytes(data["tx"]),
-                               "-"])
-        iface_rows.sort(key=lambda row: (str(row[0]), -int(row[2] or 0)))
+        for (router_name, group), count in sorted(iface_bars.items(),
+                                                  key=lambda kv: (-kv[1], kv[0])):
+            per_router_total = per_router.get(router_name) or 1
+            iface_rows.append([router_name, group, count,
+                               "%d%%" % round(count * 100.0 / per_router_total)])
 
-        # --- uptime buckets / stany / predkosci
-        buckets = {name: 0 for name, _ in BUCKETS}
-        bands, states = {}, {}
+        buckets = {"< 5 min": 0, "5 min - 1 h": 0, "1 h - 1 d": 0,
+                   "1 d - 7 d": 0, "7 d - 30 d": 0, ">= 30 d": 0, "brak": 0}
         for client in clients:
             uptime = client.uptime
             if uptime is None:
-                buckets["brak"] = buckets.get("brak", 0) + 1
+                buckets["brak"] += 1
+            elif uptime < 300:
+                buckets["< 5 min"] += 1
+            elif uptime < 3600:
+                buckets["5 min - 1 h"] += 1
+            elif uptime < 86400:
+                buckets["1 h - 1 d"] += 1
+            elif uptime < 7 * 86400:
+                buckets["1 d - 7 d"] += 1
+            elif uptime < 30 * 86400:
+                buckets["7 d - 30 d"] += 1
             else:
-                for name, limit in BUCKETS:
-                    if limit is None or uptime < limit:
-                        buckets[name] = buckets.get(name, 0) + 1
-                        break
-            band = client.band or "brak"
-            bands[band] = bands.get(band, 0) + 1
-            state = client.state or "?"
-            states[state] = states.get(state, 0) + 1
+                buckets[">= 30 d"] += 1
 
-        top_rx = sorted(clients, key=lambda c: c.rx_bytes or 0,
-                        reverse=True)[:10]
-        top_tx = sorted(clients, key=lambda c: c.tx_bytes or 0,
-                        reverse=True)[:10]
-
+        top_rx = sorted(clients, key=lambda c: c.rx_bytes or 0, reverse=True)[:10]
+        top_tx = sorted(clients, key=lambda c: c.tx_bytes or 0, reverse=True)[:10]
         actions = self.actions(15)
-        action_rows = [[a.get("time"), a.get("id"), a.get("kind"),
-                        _action_login(a), a.get("ip"),
-                        a.get("method") or "-", a.get("status"),
+        action_rows = [[a.get("time"), a.get("id"), a.get("kind"), _action_login(a),
+                        a.get("ip"), a.get("method") or "-", a.get("status"),
                         a.get("duration_ms"), a.get("nas"),
                         _short(_action_error(a), 60)] for a in actions]
 
         rx_total = sum(c.rx_bytes or 0 for c in clients)
         tx_total = sum(c.tx_bytes or 0 for c in clients)
         ppp_cfg = (getattr(self.ctx, "cfg", {}) or {}).get("pppoe") or {}
-        counters = self._exec_stats()
+        ppp = getattr(self.ctx, "ppp", None)
+        counters = dict(getattr(getattr(self.ctx, "executor", None) or object(),
+                                "counters", {}) or {})
 
         return {
             "title": "pppoe stats",
             "kv": [_kv("Podsumowanie", [
                 ("sesje w cache", len(clients)),
                 ("wiek cache [s]", self._cache_age()),
-                ("zrodla", ", ".join("%s=%s" % (k, v)
-                                     for k, v in sorted(sources.items())) or "-"),
                 ("per router", ", ".join("%s=%s" % (k, v)
-                                         for k, v in sorted(per_router.items()))
-                 or "-"),
+                                         for k, v in sorted(per_router.items())) or "-"),
                 ("w stanach", ", ".join("%s=%s" % (k, v)
                                         for k, v in sorted(states.items())) or "-"),
-                ("interfejsow", len(iface_map)),
                 ("z IPv6 ND", sum(1 for c in clients if c.pppoe_ip6)),
                 ("z IPv6 PD", sum(1 for c in clients if c.pppoe_ip6_dp)),
                 ("zablokowani", sum(1 for c in clients if c.started is False)),
                 ("ruch RX / TX", "%s / %s" % (human_bytes(rx_total),
                                               human_bytes(tx_total))),
-                ("akcje (cykl)", self._exec_summary(counters)),
-                ("ostatni cykl", self._ppp_attr("last_summary") or "-"),
-                ("blad ostatni", self._ppp_attr("last_error") or "-"),
+                ("ostatni cykl", getattr(ppp, "last_summary", None) or "-"),
+                ("blad ostatni", getattr(ppp, "last_error", None) or "-"),
                 ("kolejka jobs", self._jobs_size()),
+                ("akcje (cykl)", ", ".join("%s=%s" % (k, v)
+                                           for k, v in sorted(counters.items())) or "-"),
                 ("orphan_policy", ppp_cfg.get("orphan_policy", "report")),
                 ("dry_run", (getattr(self.ctx, "cfg", {}) or {}).get("dry_run")),
                 ("wersja", self._version()),
             ])],
             "tables": [
-                _table("Routery", ["router", "adres", "stan", "sesje",
-                                   "last_ok", "blad"],
+                _table("Routery", ["router", "adres", "stan", "sesje", "last_ok", "blad"],
                        router_rows, align={"sesje": "r"},
                        footer=["SUM", "", "", total, "", ""]),
-                _table("Interfejsy", ["router", "interfejs", "sesje", "rx",
-                                      "tx", "band"],
-                       iface_rows, align={"sesje": "r"},
-                       note="accel: inbound-if (vlanXXXX), NE8000: interface"),
+                _table("Interfejsy", ["router", "interfejs", "sesje", "udzial"],
+                       iface_rows, align={"sesje": "r", "udzial": "r"}),
                 _table("Uptime sesji", ["bucket", "sesje"],
-                       [[name, buckets.get(name, 0)] for name, _ in BUCKETS],
-                       align={"sesje": "r"}),
+                       [[k, v] for k, v in buckets.items()], align={"sesje": "r"}),
                 _table("Top 10 RX", ["login", "ip", "rx", "tx"],
                        [[c.username, c.pppoe_ip, human_bytes(c.rx_bytes),
                          human_bytes(c.tx_bytes)] for c in top_rx],
@@ -476,11 +455,10 @@ class Diagnostics:
                          human_bytes(c.rx_bytes)] for c in top_tx],
                        align={"rx": "r", "tx": "r"}),
                 _table("Predkosci (down/up)", ["band", "sesje"],
-                       [[k, v] for k, v in
-                        sorted(bands.items(), key=lambda x: -x[1])[:12]],
+                       [[k, v] for k, v in sorted(bands.items(),
+                                                  key=lambda x: -x[1])[:12]],
                        align={"sesje": "r"}),
-                _table("Ostatnie akcje", ACTION_COLS, action_rows,
-                       align=ACTION_ALIGN,
+                _table("Ostatnie akcje", ACTION_COLS, action_rows, align=ACTION_ALIGN,
                        note="szczegoly: 'action <id>' / GET /diag/action/<id>"),
             ],
         }
@@ -536,43 +514,48 @@ class Diagnostics:
                                   or "brak")]
         return result
 
-    # ------------------------------------------------------------ client show
     def client(self, ident, days=None, include_raw=False, history=None):
         days = int(days or self.nat444_days)
-        limit = int(history or self.client_history_limit)
+        limit = int(history or self.history_limit)
         result = {"title": "client show %s" % ident, "ident": str(ident),
-                  "days": days, "found": False, "kv": [], "tables": [],
-                  "notes": []}
+                  "days": days, "found": False, "kv": [], "tables": [], "notes": []}
         sessions = self._match_ident(ident)
 
         if not sessions:
-            hist = self._radacct(ident, days=self.radacct_days, limit=limit)
-            result["notes"].append(
-                "brak aktywnej sesji w cache dla %s (klient offline)" % ident)
+            hist = self._radacct(ident, days=days, limit=limit)
+            result["notes"].append("BRAK AKTYWNEJ SESJI dla %s (klient offline)" % ident)
             if self.last_radacct_error:
                 result["notes"].append("radacct: %s" % self.last_radacct_error)
             if hist:
-                result["tables"].append(_table(
-                    "radacct (%s dni, %s sesji)" % (self.radacct_days, len(hist)),
-                    RADACCT_COLS, hist, align=RADACCT_ALIGN))
+                last = hist[0]
+                result["kv"].append(_kv("Ostatnia sesja (radacct)", [
+                    ("login", last.get("username")),
+                    ("ip", last.get("ip")),
+                    ("start", last.get("start")),
+                    ("stop", last.get("stop")),
+                    ("aktywna", "TAK" if last.get("active") else "NIE"),
+                    ("czas", last.get("duration") or "-"),
+                    ("RX / TX", "%s / %s" % (last.get("rx"), last.get("tx"))),
+                    ("NAS", last.get("nas")),
+                    ("powod zamkniecia", last.get("cause")),
+                ]))
+                result["tables"].append(
+                    _table("radacct (%s dni)" % days, RADACCT_COLS, hist,
+                           align=RADACCT_ALIGN))
             return result
 
         result["found"] = True
         for session in sessions:
             client = self._to_client(session)
-            client.nat444 = self._call("nat444_by_ip", client.pppoe_ip,
-                                       days=days) or []
+            client.nat444 = self._call("nat444_by_ip", client.pppoe_ip, days=days) or []
             client.nat1n = self._call("nat1n_actual", client.pppoe_ip) or []
             firewall = self._call("fw_forward_list", client.pppoe_ip) or []
-
             customer = (client.db or {}).get("customer")
             if customer is None:
                 cid = client.client_id or self._call("client_id_by_username",
-                                                    client.username)
+                                                     client.username)
                 customer = self._call("client_info", cid) if cid else None
-
-            hist = self._radacct(client.username, days=self.radacct_days,
-                                 limit=limit)
+            hist = self._radacct(client.username, days=days, limit=limit)
             if self.last_radacct_error:
                 result["notes"].append("radacct: %s" % self.last_radacct_error)
 
@@ -583,14 +566,14 @@ class Diagnostics:
                 ("ip (framed)", client.pppoe_ip),
                 ("MAC", client.mac),
                 ("interfejs", client.iface or "-"),
-                ("interfejs wejsciowy", client.inbound_if or "-"),
+                ("interfejs zbiorczy", client.uplink_iface or "-"),
                 ("router", client.router),
-                ("zrodlo", "%s / %s" % (client.router_kind or "-",
-                                        client.src or "-")),
-                ("stan", client.state or "-"),
+                ("stan", client.state),
                 ("started", client.started),
-                ("uptime", client.uptime_human() or "-"),
+                ("uptime", "%s (%ss)" % (client.uptime_human() or "-",
+                                         client.uptime or 0)),
                 ("polaczony od", client.connected_at() or "-"),
+                ("sesja ID", client.session_id or "-"),
             ]))
             result["kv"].append(_kv("Adresy", [
                 ("IPv4", client.pppoe_ip),
@@ -604,7 +587,7 @@ class Diagnostics:
             ]))
             result["kv"].append(_kv("Predkosci i ruch", [
                 ("band (router)", client.band_text()),
-                ("band (baza)", _band_text((client.db or {}).get("band"))),
+                ("band (baza)", client.db_band()),
                 ("download/upload (real)", client.rate_text()),
                 ("download/upload (real) ipv4", client.rate_text("ipv4")),
                 ("download/upload (real) ipv6", client.rate_text("ipv6")),
@@ -628,24 +611,25 @@ class Diagnostics:
                 ]))
 
             if hist:
-                result["tables"].append(_table(
-                    "radacct (%s dni, %s sesji)" % (self.radacct_days, len(hist)),
-                    RADACCT_COLS, hist, align=RADACCT_ALIGN))
+                result["tables"].append(
+                    _table("radacct (%s dni, %s sesji)" % (days, len(hist)),
+                           RADACCT_COLS, hist, align=RADACCT_ALIGN))
             if client.nat444:
-                result["tables"].append(_table(
-                    "NAT444 (ostatnie %s dni)" % days, NAT444_COLS,
-                    client.nat444, align=NAT444_ALIGN))
+                result["tables"].append(
+                    _table("NAT444 (ostatnie %s dni)" % days, NAT444_COLS,
+                           client.nat444, align=NAT444_ALIGN))
             if client.nat1n and _is_accel(client):
-                result["tables"].append(_table(
-                    "Historia NAT 1:N (AGRyPrzeladowanie)", NAT1N_COLS,
-                    client.nat1n))
+                result["tables"].append(
+                    _table("Historia NAT 1:N (AGRyPrzeladowanie)", NAT1N_COLS,
+                           client.nat1n))
             if firewall:
-                result["tables"].append(_table("Firewall (forward)", FW_COLS,
-                                               firewall, align=FW_ALIGN))
+                result["tables"].append(
+                    _table("Firewall (forward)", FW_COLS, firewall, align=FW_ALIGN))
             if include_raw and client.raw:
-                result["tables"].append(_table(
-                    "Parametry z routera (%s)" % len(client.raw),
-                    ["parametr", "wartosc"], client.raw_rows()))
+                rows = client.raw_rows()
+                result["tables"].append(
+                    _table("Parametry z routera (%s)" % len(rows),
+                           ["parametr", "wartosc"], rows))
             result["session"] = client.to_dict(include_raw=include_raw)
         return result
 

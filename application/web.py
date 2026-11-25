@@ -137,6 +137,39 @@ pre{background:#0d1117;border:1px solid var(--bd);padding:10px;overflow:auto;bor
 .ibar i{display:block;height:11px;background:#0f766e;border-radius:3px}
 .icount{text-align:right;font-weight:600}
 button.tiny{padding:2px 9px;font-size:11px}
+.donut-wrap{display:flex;gap:16px;align-items:center}
+.donut-wrap svg{flex:0 0 140px}
+.donut-wrap .dnum{fill:var(--fg);font-size:24px;font-weight:700}
+.donut-wrap .dsub{fill:var(--dim);font-size:11px}
+.legend2{display:flex;flex-direction:column;gap:3px;font-size:12px;
+  max-height:190px;overflow:auto;flex:1;min-width:0}
+.legend2 .lg{display:grid;grid-template-columns:10px minmax(0,1fr) auto 46px;
+  gap:8px;align-items:center}
+.legend2 .lg i{width:10px;height:10px;border-radius:3px}
+.legend2 .nm{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.legend2 .vv{font-weight:600}
+.legend2 .pc{color:var(--dim);text-align:right}
+.trow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr) 84px;
+  gap:8px;align-items:center;margin:2px 0}
+.tname{display:flex;flex-direction:column;min-width:0}
+.tlogin{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.tip{color:var(--dim);font-size:10px}
+.tbar{background:#0d1117;border-radius:3px;height:12px;overflow:hidden}
+.tbar i{display:block;height:12px;background:#1f6feb;border-radius:3px}
+.tbar i.p{background:#8957e5}
+.tval{text-align:right;font-size:12px}
+.igroup{margin:10px 0 16px}
+.ihdr{display:flex;gap:10px;align-items:center;font-size:12px;margin-bottom:5px}
+.ihdr b{color:var(--acc);font-size:13px}
+.ilist{display:flex;flex-direction:column;gap:2px}
+.irow{display:grid;grid-template-columns:minmax(180px,320px) minmax(0,1fr) 56px;
+  gap:10px;align-items:center;font-size:12px}
+.irow.ifhidden{display:none}
+.iname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ibar{height:11px;background:#0d1117;border-radius:3px;overflow:hidden}
+.ibar i{display:block;height:11px;background:#0f766e;border-radius:3px}
+.icount{text-align:right;font-weight:600}
+button.tiny{padding:2px 9px;font-size:11px}
 </style></head><body>
 <header>
   <b>MPAGR</b>
@@ -375,11 +408,28 @@ function chartDonut(title, items){
     `<div class="legend2">${legend||'<span class="dim">brak danych</span>'}</div></div></div>`;
 }
 
-function chartTop(title, rows, labelIdx, cls){
-  // rows: [login, ip, rx|tx, other]
-  const items=(rows||[]).map(r=>({
-      login:String(r[labelIdx]??''), ip:String(r[1]??''),
-      value:parseBytes(r[2])}))
+function parseBytes(txt){
+  if(txt===null||txt===undefined) return 0;
+  const m=String(txt).trim().match(/^([\d.,]+)\s*(B|KiB|MiB|GiB|TiB|PiB)?/i);
+  if(!m) return 0;
+  const v=parseFloat(m[1].replace(',','.'))||0;
+  const u=(m[2]||'B').toLowerCase();
+  const mult={b:1,kib:1024,mib:1024**2,gib:1024**3,tib:1024**4,pib:1024**5}[u]||1;
+  return v*mult;
+}
+function fmtBytes(v){
+  const u=['B','KiB','MiB','GiB','TiB','PiB']; let i=0; v=Number(v)||0;
+  while(v>=1024 && i<u.length-1){ v/=1024; i++; }
+  return (i? v.toFixed(1):v.toFixed(0))+' '+u[i];
+}
+function shortLogin(l,n){
+  const s=String(l||''); n=n||26;
+  return s.length<=n ? s : s.slice(0,n-1)+'…';
+}
+
+function chartTop(title, rows, cls){
+  const items=(rows||[]).map(r=>({login:String(r[0]??''), ip:String(r[1]??''),
+                                  value:parseBytes(r[2])}))
     .filter(x=>x.value>0).sort((a,b)=>b.value-a.value);
   const max=items.length?items[0].value:1;
   let html=`<div class="card"><h3 style="margin-top:0">${esc(title)}</h3>`;
@@ -396,7 +446,6 @@ function chartTop(title, rows, labelIdx, cls){
 }
 
 function chartIfaceGroups(rows, perPage){
-  // rows: [router, iface, sesje, rx, tx, band]
   perPage=perPage||10;
   const groups={};
   (rows||[]).forEach(r=>{
@@ -445,13 +494,46 @@ function chartBuckets(title, rows, labelIdx, valueIdx, cls){
   });
   return html+'</div>';
 }
+
+function chartActions(actions){
+  const now=Date.now();
+  const buckets=[], index={};
+  for(let i=23;i>=0;i--){
+    const d=new Date(now-i*3600000);
+    const key=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+
+      String(d.getDate()).padStart(2,'0')+'T'+String(d.getHours()).padStart(2,'0');
+    const b={key,label:String(d.getHours()).padStart(2,'0')+':00',count:0,ok:0,err:0};
+    buckets.push(b); index[key]=b;
+  }
+  (actions||[]).forEach(a=>{
+    if(!a.ts) return;
+    const d=new Date(a.ts*1000);
+    const key=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+
+      String(d.getDate()).padStart(2,'0')+'T'+String(d.getHours()).padStart(2,'0');
+    const b=index[key]; if(!b) return;
+    b.count++; if(a.status==='ok') b.ok++; else b.err++;
+  });
+  const total=buckets.reduce((s,b)=>s+b.count,0);
+  const shown=buckets.filter(b=>b.count>0);
+  const max=Math.max.apply(null,[1].concat(shown.map(b=>b.count)));
+  let html=`<div class="card chart"><h3 style="margin-top:0">Akcje — 24 h `+
+    `<span class="dim">(razem ${total}, błędów ${buckets.reduce((s,b)=>s+b.err,0)})</span></h3>`;
+  if(!shown.length){ html+='<p class="dim">brak akcji w ostatnich 24 h</p>'; }
+  shown.forEach(b=>{
+    const w=Math.max(2,Math.round(b.count/max*100));
+    html+=`<div class="row"><div class="lbl">${esc(b.label)}</div>`+
+      `<div><div class="bar ${b.err?'y':'g'}" style="width:${w}%"></div></div>`+
+      `<div class="val">${b.count} <span class="dim">(${b.ok}/${b.err})</span></div></div>`;});
+  return html+'</div>';
+}
+
 async function drawCharts(el, stats){
   const tables=stats.tables||[];
   const byTitle=p=>(tables.find(t=>String(t.title||'').toLowerCase()
                                         .startsWith(p))||{}).rows||[];
-  const routers = byTitle('routery');       // [name, host, stan, sesje, last_ok, blad]
-  const ifaces  = byTitle('interfejsy');    // [router, iface, sesje, rx, tx, band]
-  const uptime  = byTitle('uptime');        // [bucket, sesje]
+  const routers = byTitle('routery');
+  const ifaces  = byTitle('interfejsy');
+  const uptime  = byTitle('uptime');
   const topRx   = byTitle('top 10 rx');
   const topTx   = byTitle('top 10 tx');
 
@@ -460,8 +542,8 @@ async function drawCharts(el, stats){
 
   const donut = chartDonut('Sesje per router',
                            routers.map(r=>[r[0], Number(r[3])||0]));
-  const cardRx = chartTop('Top 10 RX', topRx, 0, '');
-  const cardTx = chartTop('Top 10 TX', topTx, 0, 'p');
+  const cardRx = chartTop('Top 10 RX', topRx, '');
+  const cardTx = chartTop('Top 10 TX', topTx, 'p');
 
   el.insertAdjacentHTML('afterbegin',
     `<div class="grid2">${donut}${cardRx}${cardTx}</div>`
@@ -471,6 +553,7 @@ async function drawCharts(el, stats){
       + chartActions(actions)
       + `</div>`);
 }
+
 function methodButtons(r){
   const kind = String(r.router_kind || '').toLowerCase();
   const login = esc(r.username);

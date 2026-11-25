@@ -1,22 +1,11 @@
-"""application/gnmi_columns.py
+"""Odczyt access-table z NE8000 "kolumnami" (obejscie limitu rozmiaru odpowiedzi).
 
-Odczyt access-table z NE8000 "kolumnami" (limit rozmiaru odpowiedzi routera).
-
-Fakty (zweryfikowane na AGR34/AGR35, NE8000-M8):
-  * klucz listy to 'access-index': access-table[access-index=1041]
-  * cala tabela (19k userow x 190 lisci) nie przechodzi: DataLoss: Response
-    message too big -- dlatego czytamy pojedyncze liscie (~2-6 MB).
-  * wiele lisci mozna pobrac JEDNYM wywolaniem gnmic (--path x N) - mniej
-    sesji gRPC = mniejsze obciazenie CPU routera.
-
-Tryby:
-  columns_mode: "core"  -> tylko pola potrzebne do porownania i diagnostyki
-                "full"  -> core + DNS/MTU/MRU/lease/timery + liczniki
+Klucz listy to access-index. Cala tabela nie przechodzi (DataLoss: Response too big),
+wiec pobieramy pojedyncze liscie/grupy (~2-10 MB) i skladamy.
 
 CLI:
   python3 -m application.gnmi_columns --selftest
-  python3 -m application.gnmi_columns --probe 192.168.100.34 --user X --password Y
-  python3 -m application.gnmi_columns --probe HOST --paths
+  python3 -m application.gnmi_columns --probe 192.168.100.34 --count
 """
 from __future__ import annotations
 
@@ -26,52 +15,55 @@ import re
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 PATH_IDX_RE = re.compile(r"\[access-index=(\d+)\](?:/(.*))?$")
 MODULE_RE = re.compile(r"^[a-z0-9-]+:(?=[A-Za-z])")
+NUMBER_RE = re.compile(r"^\s*([\d.,]+)\s*([KMGTPE]?i?B)?\s*$", re.I)
 
-TABLE_PATH = ("/huawei-bras-user-manage:bras-user-manage/access-tables/"
-              "access-table")
-
-DEFAULT_TIMEOUT = "180s"
+TABLE_PATH = "/huawei-bras-user-manage:bras-user-manage/access-tables/access-table"
+DEFAULT_TIMEOUT = "120s"
 DEFAULT_MAX_MSG = 64 * 1024 * 1024
 
-# --- minimum do porownania (compare) + diagnostyki (client show) ------------
+_UNITS = {"": 1, "b": 1, "kb": 1000, "kib": 1024, "mb": 1000 ** 2, "mib": 1024 ** 2,
+          "gb": 1000 ** 3, "gib": 1024 ** 3, "tb": 1000 ** 4, "tib": 1024 ** 4,
+          "pb": 1000 ** 5, "pib": 1024 ** 5}
+
 CORE_PATHS = (
-    "access-interface",
     "access-user-basic-info/access-user-name",
     "access-user-basic-info/access-ipaddress",
     "access-user-basic-info/ipv6lla-addr-prefix",
     "access-user-basic-info/ipv6-pd-addr-prefix",
+    "access-user-basic-info/access-interface",
     "access-user-basic-info/access-type",
+    "access-user-basic-info/access-mac-address",
+    "access-user-basic-info/domain-name",
     "access-user-basic-info/usr-grp-name",
     "access-user-basic-info/nat-ipaddr",
     "access-user-basic-info/nat-start-port",
     "access-user-basic-info/nat-end-port",
+    "access-user-basic-info/gate-way-addr",
     "access-user-basic-info/used-flag",
-    "access-user-basic-info/access-mac-address",
     "access-user-aaa-info/acct-session-id",
     "access-user-aaa-info/acc-onlinetime",
     "access-user-aaa-info/acc-starttime",
-    "access-user-aaa-info/clng-sta-id",
-    "access-user-acl-qos-info/user-qos-inbound-info/car-cir",
-    "access-user-acl-qos-info/user-qos-outbound-info/sq-cir",
-)
-
-# --- dodatki trybu "full" (dane prezentacyjne, mozna ograniczyc interwalem) -
-EXTRA_PATHS = (
-    "access-user-basic-info/domain-name",
-    "access-user-basic-info/gate-way-addr",
-    "access-user-basic-info/usr-ipaddr-mask",
     "access-user-aaa-info/acct-state",
+    "access-user-aaa-info/clng-sta-id",
+    "access-user-aaa-info/tim-limt",
+    "access-user-aaa-info/tim-remain",
     "access-user-aaa-info/ipv4-mtu",
     "access-user-aaa-info/mru",
     "access-user-aaa-info/dns-addr",
     "access-user-aaa-info/rds-template-name",
-    "access-user-aaa-info/tim-limt",
-    "access-user-aaa-info/tim-remain",
+    "access-user-aaa-info/ip4-acct-up-flw",
+    "access-user-aaa-info/ip4-acct-dn-flw",
+    "access-user-aaa-info/ip6-acct-up-flw",
+    "access-user-aaa-info/ip6-acct-dn-flw",
+)
+
+QOS_PATHS = (
+    "access-user-acl-qos-info/user-qos-inbound-info/car-cir",
     "access-user-acl-qos-info/user-qos-inbound-info/car-pir",
+    "access-user-acl-qos-info/user-qos-outbound-info/sq-cir",
     "access-user-acl-qos-info/user-qos-outbound-info/sq-pir",
 )
 
@@ -79,25 +71,35 @@ FLOW_BASES = ("ip4-flw-up-st-byt", "ip4-flw-dn-st-byt",
               "ip4-flw-up-st-pkt", "ip4-flw-dn-st-pkt",
               "ip6-flw-up-st-byt", "ip6-flw-dn-st-byt",
               "ip6-flw-up-st-pkt", "ip6-flw-dn-st-pkt")
+
 FLOW_PATHS = tuple("access-user-flow-statistic-info/%s%s" % (b, s)
                    for b in FLOW_BASES for s in ("-hi", "-lo"))
 FLOW_GROUP = "access-user-flow-statistic-info"
 
 
+# ------------------------------------------------------------------ pomoc
 class ColumnError(Exception):
     pass
 
 
-# ------------------------------------------------------------------ sciezki
-def _set_nested(target, keys, value):
-    node = target
-    for key in keys[:-1]:
-        nxt = node.get(key)
-        if not isinstance(nxt, dict):
-            nxt = {}
-            node[key] = nxt
-        node = nxt
-    node[keys[-1]] = value
+def _as_float(value):
+    """'8.5 GiB' / '1234' / 1024 / '(0,999)' -> float (bajty)."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip().replace("\u00a0", "")
+    pair = re.fullmatch(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", text)
+    if pair:
+        return float((int(pair.group(1)) << 32) + int(pair.group(2)))
+    match = NUMBER_RE.match(text)
+    if not match:
+        digits = re.search(r"\d+", text)
+        return float(digits.group()) if digits else 0.0
+    number = float(match.group(1).replace(",", "."))
+    return number * _UNITS.get((match.group(2) or "").lower(), 1)
 
 
 def _deep_merge(target, keys, source):
@@ -177,28 +179,16 @@ def _collapse_pairs(node):
 
 
 # ------------------------------------------------------------------ gnmic
-def _binary(cfg):
-    return cfg.get("binary") or "/usr/local/bin/gnmic"
-
-
-def _timeout_text(cfg):
-    return str(cfg.get("columns_timeout") or cfg.get("timeout")
-               or DEFAULT_TIMEOUT)
-
-
-def _timeout_seconds(cfg):
-    text = _timeout_text(cfg)
-    match = re.match(r"(\d+)", text)
-    return int(match.group(1)) if match else 180
-
-
 def _base_cmd(cfg, address):
-    cmd = [_binary(cfg), "-a", address]
+    cmd = [cfg.get("binary") or "/usr/local/bin/gnmic", "-a", address]
     if cfg.get("username"):
         cmd += ["-u", cfg["username"]]
+    if cfg.get("password") and not cfg.get("password_via_env", True):
+        cmd += ["-p", cfg["password"]]
     cmd += ["--encoding", str(cfg.get("encoding") or "json"),
             "--format", "json",
-            "--timeout", _timeout_text(cfg),
+            "--timeout", str(cfg.get("columns_timeout") or cfg.get("timeout")
+                             or DEFAULT_TIMEOUT),
             "--max-msg-size", str(int(cfg.get("max_msg_size") or DEFAULT_MAX_MSG))]
     if (cfg.get("tls") or {}).get("enabled"):
         cmd += ["--skip-verify"]
@@ -214,100 +204,111 @@ def _env(cfg):
     return env
 
 
-def _run(cfg, address, paths, logger=None, name=""):
-    """Jedno wywolanie gnmic get dla 1..N sciezek -> {index: drzewo}."""
-    cmd = _base_cmd(cfg, address) + ["get"]
-    for path in paths:
-        cmd += ["--path", TABLE_PATH + "/" + str(path).strip("/")]
+def preflight(cfg, address, timeout=20.0):
+    """capabilities - szybka diagnoza AUTH/SESJE zanim ruszymy kolumny."""
+    cmd = _base_cmd(cfg, address) + ["capabilities"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout, env=_env(cfg))
+    except Exception as exc:
+        raise ColumnError("preflight [SPAWN]: %s" % exc)
+    if proc.returncode == 0:
+        return True
+    tail = " ".join((proc.stderr or "").strip().splitlines()[-3:])
+    low = tail.lower()
+    if "unauthenticated" in low:
+        raise ColumnError("preflight [AUTH]: %s" % tail[:200])
+    if "invalid authentication" in low:
+        raise ColumnError("preflight [AUTH]: %s" % tail[:200])
+    raise ColumnError("preflight [%s]: %s" % (proc.returncode, tail[:200]))
+
+
+def fetch_column(cfg, address, column, logger=None, name="", timeout=None):
+    """Jedno 'get' po kolumne/grupe -> {index: drzewo}."""
+    path = TABLE_PATH + "/" + str(column).strip("/")
+    cmd = _base_cmd(cfg, address) + ["get", "--path", path]
+    raw_timeout = str(cfg.get("columns_timeout") or cfg.get("timeout") or "120")
+    limit = timeout or (int(re.sub(r"[^0-9]", "", raw_timeout) or 120) + 60)
     started = time.time()
-    proc = subprocess.run(cmd, capture_output=True, text=True,
-                          timeout=_timeout_seconds(cfg) + 120,
-                          env=_env(cfg))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=limit, env=_env(cfg))
+    except subprocess.TimeoutExpired:
+        raise ColumnError("timeout %ss" % limit)
+    except Exception as exc:
+        raise ColumnError("%s: %s" % (type(exc).__name__, exc))
     lasted = time.time() - started
+
     if proc.returncode != 0:
-        tail = (proc.stderr or "").strip().splitlines()
-        message = tail[-1] if tail else "rc=%s" % proc.returncode
-        raise ColumnError(message)
+        tail = " ".join((proc.stderr or "").strip().splitlines()[-2:])
+        raise ColumnError(tail[:200] or "rc=%s" % proc.returncode)
+
     try:
         payload = json.loads(proc.stdout)
     except ValueError as exc:
         raise ColumnError("nie-JSON: %s" % exc)
+
     merged = {}
     _parse_payload(payload, merged)
     if logger is not None:
-        logger.display("2v", "batch %d  kolumn %5d wpisow %6.2f MB %5.1fs [%s]"
-                       % (len(paths), len(merged),
-                          len(proc.stdout) / 1024.0 / 1024.0, lasted,
-                          ", ".join(p.split("/")[-1] for p in paths[:3])),
+        logger.display("2v", "kolumna %-52s %6d wpisow %7.2f MB %5.1fs"
+                       % (column, len(merged), len(proc.stdout) / 1048576.0, lasted),
                        name or None)
     return merged
 
 
-def fetch_column(cfg, address, column, logger=None, name="", timeout=None):
-    """Pobiera JEDNA kolumne. Zwraca {access-index: drzewo lisci}.
-
-    Uzywana takze jako fallback, gdy batch nie przejdzie (jeden zly lisc nie
-    psuje calego cyklu).
-    """
-    cfg = dict(cfg or {})
-    if timeout:
-        cfg["columns_timeout"] = timeout
-    return _run(cfg, address, [column], logger, name)
+def _merge_into(target, part):
+    for index, tree in part.items():
+        _deep_merge(target.setdefault(index, {}), [], tree)
 
 
-def default_paths(cfg):
-    """Lista sciezek wg columns_mode ('core' | 'full')."""
-    mode = str((cfg or {}).get("columns_mode") or "core").lower()
-    paths = list((cfg or {}).get("columns") or CORE_PATHS)
-    if mode == "full":
-        paths += list(EXTRA_PATHS)
-    return paths
+def _batched(paths, size):
+    size = max(1, int(size or 1))
+    for index in range(0, len(paths), size):
+        yield paths[index:index + size]
 
 
-def fetch(cfg, address, logger=None, name="", workers=None, batch=None,
-          with_flow=None, paths=None):
+def fetch(cfg, address, logger=None, name="", paths=None, with_qos=True,
+          with_flow=True, allow_flow_group=True, keep_empty=False,
+          do_preflight=True):
     """Pelna tabela -> lista dictow (ksztalt jak pojedynczy 'get')."""
     cfg = cfg or {}
     name = name or cfg.get("name") or "gnmi"
-    workers = max(1, int(workers if workers is not None
-                         else cfg.get("columns_workers") or 1))
-    batch = max(1, int(batch if batch is not None
-                       else cfg.get("columns_batch") or 4))
-    paths = list(paths or default_paths(cfg))
+    if do_preflight and cfg.get("preflight", True):
+        preflight(cfg, address)
 
-    if with_flow is None:
-        with_flow = str(cfg.get("columns_flow", "auto")).lower() not in (
-            "0", "false", "no", "off")
-    if with_flow:
-        paths += list(FLOW_PATHS)
+    paths = list(paths or cfg.get("columns") or CORE_PATHS)
+    if with_qos:
+        paths += list(QOS_PATHS)
 
     merged, errors = {}, []
-
-    def run_batch(chunk):
+    batch_size = int(cfg.get("columns_batch") or 4)
+    for batch in _batched(paths, batch_size):
+        column = ",".join(batch) if len(batch) > 1 else batch[0]
         try:
-            return _run(cfg, address, chunk, logger, name), None
+            _merge_into(merged, fetch_column(cfg, address, column, logger, name))
         except ColumnError as exc:
-            # fallback: po jednej kolumnie, zeby znalezc tylko winnego
-            part = {}
-            for column in chunk:
-                try:
-                    for index, tree in fetch_column(cfg, address, column,
-                                                    logger, name).items():
-                        _deep_merge(part.setdefault(index, {}), [], tree)
-                except ColumnError as inner:
-                    errors.append("%s: %s" % (column, inner))
-            return part, str(exc)
+            if len(batch) > 1:
+                for single in batch:
+                    try:
+                        _merge_into(merged, fetch_column(cfg, address, single,
+                                                         logger, name))
+                    except ColumnError as exc2:
+                        errors.append("%s: %s" % (single, exc2))
+            else:
+                errors.append("%s: %s" % (batch[0], exc))
 
-    chunks = [paths[i:i + batch] for i in range(0, len(paths), batch)]
-    if workers > 1 and len(chunks) > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(run_batch, chunks))
-    else:
-        results = [run_batch(chunk) for chunk in chunks]
-
-    for part, _ in results:
-        for index, tree in part.items():
-            _deep_merge(merged.setdefault(index, {}), [], tree)
+    if with_flow and allow_flow_group:
+        try:
+            _merge_into(merged, fetch_column(cfg, address, FLOW_GROUP, logger, name))
+        except ColumnError:
+            allow_flow_group = False
+    if with_flow and not allow_flow_group:
+        for column in FLOW_PATHS:
+            try:
+                _merge_into(merged, fetch_column(cfg, address, column, logger, name))
+            except ColumnError as exc:
+                errors.append("%s: %s" % (column, exc))
 
     nodes = []
     for index in sorted(merged):
@@ -315,18 +316,22 @@ def fetch(cfg, address, logger=None, name="", workers=None, batch=None,
         if not isinstance(tree, dict):
             continue
         tree.setdefault("access-index", index)
+        if not keep_empty and not (tree.get("access-user-basic-info") or {}
+                                   .get("access-user-name")):
+            continue
         nodes.append(tree)
 
     if logger is not None:
-        logger.display("1v", "kolumny: %d userow, %d bledow (workers=%d, batch=%d)"
-                       % (len(nodes), len(errors), workers, batch), name)
+        logger.display("1v", "kolumny: %d userow, %d bledow (workers=%s, batch=%s)"
+                       % (len(nodes), len(errors),
+                          cfg.get("columns_workers", 1), batch_size), name)
         for item in errors[:5]:
             logger.display("e3", "  %s" % item[:180], name)
     return nodes
 
 
 # ------------------------------------------------------------------ selftest
-SELFTEST = [
+SELFTEST_PAYLOAD = [
     {"updates": [
         {"Path": "huawei-bras-user-manage:bras-user-manage/access-tables/"
                  "access-table[access-index=0]/access-user-basic-info/"
@@ -340,8 +345,8 @@ SELFTEST = [
     {"updates": [
         {"Path": "huawei-bras-user-manage:bras-user-manage/access-tables/"
                  "access-table[access-index=0]/access-user-flow-statistic-info",
-         "values": {"y": {"ip4-flw-up-st-byt-hi": 0,
-                          "ip4-flw-up-st-byt-lo": 193057652}}},
+         "values": {"y": {"ip4-flw-up-st-byt-hi": 0, "ip4-flw-up-st-byt-lo": 193057652,
+                          "ip6-flw-dn-st-byt-hi": 1, "ip6-flw-dn-st-byt-lo": 993239559}}},
     ]},
 ]
 
@@ -352,28 +357,43 @@ def selftest():
     def check(title, condition, detail=""):
         nonlocal ok
         if condition:
-            print("[OK  ] %-30s %s" % (title, detail))
+            print("[OK  ] %-34s %s" % (title, detail))
         else:
             ok = False
-            print("[FAIL] %-30s %s" % (title, detail))
+            print("[FAIL] %-34s %s" % (title, detail))
 
     merged = {}
-    for payload in SELFTEST:
+    for payload in SELFTEST_PAYLOAD:
         _parse_payload(payload, merged)
     check("indeksy", sorted(merged) == [0, 1], str(sorted(merged)))
-    tree = _collapse_pairs(merged[0])
-    check("hi/lo", tree["access-user-flow-statistic-info"]["ip4-flw-up-st-byt"]
-          == {"high": 0, "low": 193057652})
-    from .gnmi_dialin import to_params
-    tree.setdefault("access-user-basic-info", {})["access-type"] = "PPPoE"
-    params = to_params(tree)
-    check("name", params.get("User name") == "200000223710_5nQtMN@multiplay.pl")
-    check("bytes", params.get("Up bytes number(high,low)") == 193057652)
+
+    tree = _collapse_pairs(merged.get(0, {}))
+    tree.setdefault("access-index", 0)
+    check("hi/lo zlozone",
+          tree["access-user-flow-statistic-info"].get("ip4-flw-up-st-byt")
+          == {"high": 0, "low": 193057652},
+          str(tree["access-user-flow-statistic-info"].get("ip4-flw-up-st-byt")))
+    check("_as_float GiB", _as_float("8.5 GiB") == int(8.5 * 1024 ** 3),
+          str(_as_float("8.5 GiB")))
+    check("_as_float int", _as_float("1234") == 1234.0)
+
+    try:
+        from .gnmi_dialin import to_params
+        params = to_params(tree)
+        check("to_params name",
+              params.get("User name") == "200000223710_5nQtMN@multiplay.pl",
+              str(params.get("User name")))
+        check("to_params up bytes",
+              params.get("Up bytes number(high,low)") == 193057652,
+              str(params.get("Up bytes number(high,low)")))
+    except Exception as exc:
+        check("integracja", False, repr(exc))
 
     print("\n%s" % ("SELFTEST OK" if ok else "SELFTEST FAILED"))
     return 0 if ok else 1
 
 
+# ------------------------------------------------------------------ CLI
 def main(argv=None):
     import argparse
 
@@ -383,35 +403,69 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=57400)
     parser.add_argument("--user")
     parser.add_argument("--password")
+    parser.add_argument("--timeout", default=DEFAULT_TIMEOUT)
+    parser.add_argument("--max-msg-size", type=int, default=DEFAULT_MAX_MSG)
     parser.add_argument("--limit", type=int, default=2)
     parser.add_argument("--paths", action="store_true")
+    parser.add_argument("--only-name", action="store_true")
+    parser.add_argument("--count", action="store_true")
+    parser.add_argument("--no-flow", action="store_true")
+    parser.add_argument("--no-qos", action="store_true")
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args(argv)
 
     if args.selftest:
         return selftest()
     if args.paths:
+        print("CORE_PATHS (%d):" % len(CORE_PATHS))
         for item in CORE_PATHS:
-            print("core  " + item)
-        for item in EXTRA_PATHS:
-            print("extra " + item)
+            print("  " + item)
+        print("\nQOS_PATHS (%d):" % len(QOS_PATHS))
+        for item in QOS_PATHS:
+            print("  " + item)
+        print("\nFLOW_GROUP: %s" % FLOW_GROUP)
         return 0
     if not args.probe:
         parser.print_help()
         return 2
 
     cfg = {"binary": "/usr/local/bin/gnmic", "username": args.user,
-           "password": args.password, "encoding": "json",
-           "tls": {"enabled": False}, "columns_mode": "core"}
-    nodes = fetch(cfg, "%s:%s" % (args.probe, args.port), None, "probe")
-    print("userow: %d" % len(nodes))
+           "password": args.password, "password_via_env": True,
+           "encoding": "json", "tls": {"enabled": False},
+           "columns_timeout": args.timeout, "max_msg_size": args.max_msg_size,
+           "columns_batch": args.batch, "columns_workers": args.workers,
+           "preflight": True}
+    address = "%s:%s" % (args.probe, args.port)
+
+    class _Log:
+        def display(self, level="i", message=None, target=None, color=None, **kwargs):
+            if message is None:
+                message = kwargs.get("messages", "")
+            print("%s %-4s %-10s %s" % (time.strftime("%H:%M:%S"), level,
+                                        target or "", message))
+
+    paths = (["access-user-basic-info/access-user-name"] if args.only_name else None)
+    started = time.time()
+    try:
+        nodes = fetch(cfg, address, logger=_Log(), name="probe", paths=paths,
+                      with_qos=not args.no_qos, with_flow=not args.no_flow)
+    except ColumnError as exc:
+        print("przerwano: %s" % exc)
+        return 1
+    print("\nuserow: %d  |  czas: %.1fs" % (len(nodes), time.time() - started))
+    if args.count:
+        return 0 if nodes else 1
+
     from .gnmi_dialin import to_params
-    for node in nodes[:args.limit]:
+    for node in nodes[: args.limit]:
         params = to_params(node)
-        print("\n--- %s (%s) ---" % (params.get("User name"),
-                                     params.get("User IP address")))
+        print("\n--- %s (%s) idx=%s ---" % (params.get("User name"),
+                                            params.get("User IP address"),
+                                            params.get("User access index")))
         for key in sorted(params):
             if not key.startswith("raw/"):
-                print("  %-32s %s" % (key, params[key]))
+                print("  %-34s %s" % (key, params[key]))
     return 0 if nodes else 1
 
 

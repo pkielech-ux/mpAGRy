@@ -196,41 +196,35 @@ def _sample(text, lines=40, limit=4000):
 def _is_section_header(text):
     return bool(text) and text.endswith(":") and text.count(":") == 1
 
+"""Warstwa zgodnosci: wszystko zyje teraz w application.router / application.client."""
+from .router import (  # noqa: F401
+    AccessUsers, Router, RouterPool, normalize_huawei_interface,
+    parse_cid_table, parse_pppoe_brief,
+)
+
+__all__ = ["AccessUsers", "Router", "RouterPool", "parse_access_users",
+           "build_clients", "normalize_huawei_interface", "parse_cid_table",
+           "parse_pppoe_brief"]
+
 
 def parse_access_users(raw):
-    """'display access-user ... verbose [nop]' -> lista dictow (1/user)."""
-    sessions, current, owners, section = [], None, None, None
+    return Router.parse_access_users(raw)
 
-    for line in (raw or "").splitlines():
-        line = line.rstrip("\r")
-        if not line.strip():
-            continue
-        stripped = line.strip()
-        if SEP_RE.match(line) or PROMPT_LINE_RE.match(stripped):
-            continue
 
-        if _is_section_header(stripped):
-            section = stripped[:-1].strip()
-            if section.lower() == "basic":
-                current, owners = {}, {}
-                sessions.append(current)
+def build_clients(sessions, client_cls=None, ip6_network=None, router_name=None,
+                  src="huawei", raw_exclude=()):
+    from .client import ClientPPPoE, norm_prefix
+    client_cls = client_cls or ClientPPPoE
+    users = AccessUsers()
+    for params in sessions or []:
+        name = str(params.get("User name") or "").lower()
+        if not name:
             continue
-
-        if current is None or section is None:
-            continue
-        kv = split_kv(line)
-        if not kv or not kv[0]:
-            continue
-        key, value = kv
-        base = key
-        if owners is not None and key in owners and owners[key] != section:
-            key = "%s/%s" % (section, key)
-        if owners is not None:
-            owners[base] = section
-        current[key] = value
-
-    return sessions
-
+        users[name] = params
+    dummy = Router(router_name or "huawei", "0.0.0.0")
+    dummy.kind = "huawei" if src in ("huawei", "ssh") else src
+    dummy.raw_exclude = set(raw_exclude or ())
+    return dummy.to_pppoe_clients(users, client_cls, ip6_network or norm_prefix)
 
 # ------------------------------------------------------------------ parser brief
 def _brief_field(token):
@@ -484,35 +478,6 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
         except Exception:
             pass
     return tmp
-
-
-def build_clients(sessions, client_cls=ClientPPPoE, ip6_network=None,
-                  router_name=None, src="huawei", raw_exclude=()):
-    ip6_network = ip6_network or _default_ip6_network
-    raw_exclude = set(raw_exclude or ())
-    clients, scores = {}, {}
-
-    for params in sessions or []:
-        if not isinstance(params, dict):
-            continue
-
-        access_type = str(params.get("User access type") or "").strip().lower()
-        if access_type and "pppoe" not in access_type and access_type not in ("", "-"):
-            continue
-
-        ip = _clean(params.get("User IP address"))
-        if not ip or not _usable_ipv4(ip):
-            continue
-        ip = str(ip).split("/")[0].strip()
-
-        score = _session_score(params)
-        if ip in clients and score <= scores.get(ip, -1):
-            continue
-        scores[ip] = score
-        clients[ip] = _client_from_params(params, ip, client_cls, ip6_network,
-                                          router_name, src, raw_exclude)
-    return clients
-
 
 # ------------------------------------------------------------------ collector
 class AccessCollector:
