@@ -59,6 +59,20 @@ _IFACE_FULL = {
     "50ge": "50GE", "100ge": "100GE", "400ge": "400GE",
 }
 
+# ------------------------------------------------------------------ liczby
+def _as_float(value, default=0.0):
+    """Cokolwiek dostaniemy (None, funkcja, '12.5', 12) -> float z defaultem.
+
+    Chroni arytmetyke czasu przed 'bad operand type for unary -: function'
+    (gdy przez pomylke w atrybucie znajdzie sie funkcja, np. time.time
+    bez nawiasow) oraz przed None/'abc' z configu.
+    """
+    if callable(value):
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
 
 def _usable_ipv4(value):
     """Czy adres nadaje sie na klucz sesji (odrzuca placeholdery)."""

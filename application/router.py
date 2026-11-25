@@ -894,37 +894,72 @@ class RouterPool:
 
         accel_cfg = cfg.get("accel") or {}
         if accel_cfg.get("enabled", False):
-            template = accel_cfg.get("host_template") or "172.31.8.%s"
+            template = str(accel_cfg.get("host_template")
+                           or "172.31.8.%s").strip() or "172.31.8.%s"
             alias = {"agr_knu_list": "knu", "agr_opo_list": "opo",
                      "agr_knu_opo": "opo", "agr_knu": "knu", "agr_opo": "opo"}
             known = {router.name for router in self.routers}
+
             for group_name, numbers in (accel_cfg.get("groups") or {}).items():
                 group = alias.get(str(group_name).lower(), str(group_name).lower())
-                for number in (numbers or []):
+                for raw_number in (numbers or []):
+                    try:
+                        number = int(raw_number)
+                    except (TypeError, ValueError):
+                        self.logger.display("e1", "accel: zly numer %r w grupie %s"
+                                            % (raw_number, group_name), "ROUTER")
+                        continue
+
                     name = "agr%s" % number
                     if name in known:
                         continue
-                    mode = accel_cfg.get("mode", "monitor")
+
+                    mode = str(accel_cfg.get("mode") or "monitor").lower()
                     monitor_interval = int(accel_cfg.get("monitor_interval") or 0)
+
+                    try:
+                        host = template % number
+                    except (TypeError, ValueError):
+                        host = ""
+
                     entry = {
-                        "number": int(number),
-                        "host": template % number,
+                        "number": number,
+                        "host": host,
+                        "host_template": template,  # <-- jawne przekazanie
                         "port": int(accel_cfg.get("port", 55200)),
                         "ports": accel_cfg.get("ports"),
                         "username": accel_cfg.get("username"),
                         "password": accel_cfg.get("password"),
                         "timeout": accel_cfg.get("timeout", 10),
                         "command_timeout": accel_cfg.get("command_timeout", 60),
-                        "terminate_prefer": accel_cfg.get("terminate_prefer", "ifname"),
+                        "terminate_prefer": accel_cfg.get("terminate_prefer",
+                                                          "ifname"),
                         "raw_exclude": raw_exclude,
                         "group": group,
                         "mode": mode,
                         "poll_interval": (monitor_interval
-                                          if str(mode).lower() == "monitor" else 0),
+                                          if mode == "monitor" else 0),
                     }
-                    entry.update((accel_cfg.get("overrides") or {}).get(name) or {})
-                    self.routers.append(AccelRouter(name, entry, self.logger))
+
+                    # overrides moga nadpisac host - jesli nadpisza pustym,
+                    # wracamy do template (nigdy pusty host)
+                    overrides = (accel_cfg.get("overrides") or {}).get(name) or {}
+                    entry.update(overrides)
+
+                    if not str(entry.get("host") or "").strip():
+                        try:
+                            entry["host"] = template % number
+                        except (TypeError, ValueError):
+                            entry["host"] = ""
+
+                    router = AccelRouter(name, entry, self.logger)
+                    self.routers.append(router)
                     known.add(name)
+
+                    self.logger.display(
+                        "2v", "accel %s -> %s:%s [%s/%s]"
+                              % (name, router.host or "BRAK HOSTA", router.port,
+                                 router.group, router.mode), "ROUTER")
 
         if not self.routers:
             self.logger.display("e1", "brak routerow w konfiguracji", "ROUTER")

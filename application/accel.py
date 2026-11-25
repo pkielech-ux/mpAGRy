@@ -460,30 +460,33 @@ class AccelRouter:
         self.cfg = cfg or {}
         self.logger = logger or Logger()
 
+        # --- numer: jawne cfg.number -> cyfry z nazwy (agr30 -> 30)
         number = self.cfg.get("number")
-        try:
-            number = int(number) if number is not None else None
-        except (TypeError, ValueError):
-            number = None
+        if number in (None, ""):
+            match = re.search(r"(\d+)\s*$", str(name or ""))
+            number = int(match.group(1)) if match else None
+        else:
+            try:
+                number = int(number)
+            except (TypeError, ValueError):
+                number = None
+
+        # --- host: jawne cfg.host -> cfg.host_template -> domyslny 172.31.8.%s
+        template = (self.cfg.get("host_template")
+                    or self.cfg.get("template") or "").strip()
+        if not template:
+            template = "172.31.8.%s"
 
         host = str(self.cfg.get("host") or "").strip()
-
-        # fallback: numer z nazwy routera (agr30 -> 30) + accel.host_template
-        if not host and number is None:
-            match = re.search(r"(\d+)\s*$", str(name or ""))
-            if match:
-                number = int(match.group(1))
-
         if not host and number is not None:
-            template = str(self.cfg.get("host_template")
-                           or self.cfg.get("template") or "172.31.8.%s")
             try:
-                host = template % number
+                host = template % int(number)
             except (TypeError, ValueError):
                 host = ""
 
         self.host = host
         self.number = number
+        self.host_template = template
 
         ports = self.cfg.get("ports")
         self.ports = [int(p) for p in ports] if ports else list(DEFAULT_PORTS)
@@ -514,12 +517,17 @@ class AccelRouter:
         self.config_error = None
 
         if not self.host:
-            self.config_error = ('brak "host" (dodaj host albo number przy '
-                                 'accel.host_template - np. 172.31.8.%s)')
+            self.config_error = ('brak host: ustaw cfg.host albo cfg.number '
+                                 'przy accel.host_template (teraz: %r)'
+                                 % (template,))
             self.mode = "monitor"
             if self.logger is not None:
                 self.logger.display("e1", "%s: %s" % (name, self.config_error),
                                     "ROUTER")
+        elif self.logger is not None:
+            self.logger.display("2v", "%s: accel -> %s:%s (%s)"
+                                % (name, self.host, self.port,
+                                   "telnet"), "ROUTER")
 
     # -------------------------------------------------------------- dostep
     @property
