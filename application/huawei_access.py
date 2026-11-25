@@ -33,6 +33,8 @@ DIGITS_RE = re.compile(r"^\s*(\d+)")
 COUNTER_RE = re.compile(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
+PLACEHOLDER_IPS = {"", "-", "0.0.0.0", "255.255.255.255", "none", "n/a"}
+
 DEFAULT_BULK_CMD = "display access-user user-type pppoe verbose nop"
 DEFAULT_BRIEF_CMD = "display access-user user-type pppoe brief"
 DEFAULT_IFACE_CMD = "display access-user interface {iface} verbose nop"
@@ -57,6 +59,20 @@ _IFACE_FULL = {
     "50ge": "50GE", "100ge": "100GE", "400ge": "400GE",
 }
 
+
+def _usable_ipv4(value):
+    """Czy adres nadaje sie na klucz sesji (odrzuca placeholdery)."""
+    if value in (None, ""):
+        return False
+    text = str(value).split("/", 1)[0].strip()
+    if text.lower() in PLACEHOLDER_IPS:
+        return False
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return False
+    return not (addr.is_unspecified or addr.is_multicast or addr.is_reserved
+                or addr.is_loopback or addr.is_link_local)
 
 # ------------------------------------------------------------------ pomoc
 def split_kv(line):
@@ -569,7 +585,7 @@ def build_clients(sessions, client_cls=ClientPPPoE, ip6_network=None,
                 access_type not in ("", "-"):
             continue
         ip = _clean(params.get("User IP address"))
-        if not ip:
+        if not ip or not _usable_ipv4(ip):
             continue
         ip = str(ip).split("/")[0].strip()
         if not IPV4_RE.match(ip):
@@ -736,71 +752,48 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
     cfg = pppoe_cfg if pppoe_cfg is not None else (app_config.get("pppoe") or {})
 
     router_cfg = ((app_config.get("router") or {}).get(router.name) or {})
-    legacy = str(router_cfg.get("fetch_mode")
-                 or cfg.get("fetch_mode") or "").lower()
     source = str(router_cfg.get("access_source")
-                 or cfg.get("access_source") or "").lower()
-    if source not in ("ssh", "auto", "telemetry"):
-        source = legacy if legacy in ("auto", "telemetry") else "ssh"
+                 or cfg.get("access_source") or "ssh").lower()
+    base_age = float(router_cfg.get("access_telemetry_max_age")
+                     or cfg.get("access_telemetry_max_age") or 900)
 
-    max_age = float(router_cfg.get("access_telemetry_max_age")
-                    or cfg.get("access_telemetry_max_age") or 900)
+    def _log(level, text):
+        if getattr(router, "logger", None) is not None:
+            router.logger.display(level, text, router.name)
 
     if source in ("auto", "telemetry"):
         try:
             from .gnmi_dialin import STORE
             store = getattr(router, "telemetry_store", None) or STORE
-            age = store.age(router.name)
             params = store.param_list(router.name)
-            fresh = params and (age is None or age <= max_age)
-
-            if fresh:
-                clients = build_clients(params, client_cls, ip6_network,
-                                        router.name, "gnmi",
-                                        getattr(router, "raw_exclude", ()) or (),
-                                        logger=router.logger)
-                if clients:
-                    router.logger and router.logger.display(
-                        "2v", "gNMI: %d sesji (wiek %ss)"
-                              % (len(clients), age if age is not None else "?"),
-                        router.name)
-                    return clients
-
-            # --- NOWE: nie swieze, ale mamy dane. SSH tylko gdy jawnie kazano. ---
-            stale_policy = str(
-                router_cfg.get("access_stale_policy")
-                or cfg.get("access_stale_policy") or "gnmi").lower()
-
-            if params and stale_policy == "gnmi":
-                clients = build_clients(params, client_cls, ip6_network,
-                                        router.name, "gnmi",
-                                        getattr(router, "raw_exclude", ()) or (),
-                                        logger=router.logger)
-                if clients:
-                    router.logger and router.logger.display(
-                        "e3", "gNMI: dane NIEAKTUALNE (wiek %ss > %ss), "
-                              "uzywam %d sesji zamiast SSH (access_stale_policy=gnmi)"
-                              % (age, max_age, len(clients)), router.name)
-                    return clients
-
-            if not params:
-                reason = "brak danych w store (kolumny nie pobraly sie?)"
+            if params:
+                age = store.age(router.name)
+                limit = store.max_age(router.name, base_age)
+                busy = store.busy(router.name)
+                fresh = busy or age is None or age <= limit
+                if fresh:
+                    clients = build_clients(
+                        params, client_cls, ip6_network, router.name, "gnmi",
+                        getattr(router, "raw_exclude", ()) or ())
+                    if clients:
+                        _log("2v", "gNMI: %d sesji (wiek %ss, limit %.0fs%s)"
+                             % (len(clients),
+                                age if age is not None else "?", limit,
+                                ", poll trwa" if busy else ""))
+                        return clients
+                    _log("e3", "gNMI: %d rekordow, 0 po normalizacji -> SSH"
+                         % len(params))
+                else:
+                    _log("e3", "gNMI: dane starsze niz %.0fs (age=%ss) -> SSH"
+                         % (limit, age))
             else:
-                reason = "dane starsze niz max_age (age=%ss > %ss)" % (age, max_age)
-            router.logger and router.logger.display(
-                "e3", "gNMI: %s -> SSH" % reason, router.name)
-
+                _log("2v", "gNMI: brak danych dla %s" % router.name)
         except Exception as exc:
-            router.logger and router.logger.display(
-                "e2", "gNMI: %s -> SSH" % exc, router.name)
+            _log("e2", "gNMI: %s -> SSH" % exc)
         if source == "telemetry":
             return {}
 
-
-    mode = str(router_cfg.get("access_mode")
-               or cfg.get("access_mode")
-               or (legacy if legacy in ("bulk", "interface", "cid") else "")
-               or "interface").lower()
+    mode = str(cfg.get("access_mode") or "interface").lower()
     collector = AccessCollector(
         router, client_cls, ip6_network, mode=mode,
         logger=getattr(router, "logger", None),
@@ -815,8 +808,6 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
         raw_exclude=getattr(router, "raw_exclude", ()) or (),
     )
     return collector.collect()
-
-
 # ------------------------------------------------------------------ selftest
 SELFTEST_IFACE = """
 [~AGR34-HUA]display access-user interface Virtual-Ethernet0/1/2.2925 verbose nop

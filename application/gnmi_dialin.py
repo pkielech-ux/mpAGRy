@@ -497,6 +497,41 @@ class TelemetryStore:
         self._routers = {}
         self._meta = {}
         self._interval = {}
+        self._polling = {}
+        self._duration = {}
+
+    # ---------------------------------------------------------- stan odczytu
+    def begin_poll(self, router):
+        with self._lock:
+            self._polling[router] = time.time()
+
+    def end_poll(self, router, duration=None):
+        with self._lock:
+            self._polling.pop(router, None)
+            if duration is not None:
+                self._duration[router] = float(duration)
+
+    def busy(self, router):
+        with self._lock:
+            return router in self._polling
+
+    def duration(self, router):
+        with self._lock:
+            return self._duration.get(router)
+
+    def interval(self, router):
+        return self._interval.get(router)
+
+    def max_age(self, router, base=900.0):
+        """Adaptacyjny limit wieku telemetrii.
+
+        age liczymy od OSTATNIEGO udanego ingestu, wiec w trakcie dlugiego
+        odczytu rosnie o jego czas. Bez tego duze routery (AGR35 ~450 s/cykl)
+        ciagle wypadaly na fallback SSH i podwojnie obciazaly CPU.
+        """
+        interval = float(self._interval.get(router) or 300.0)
+        duration = float(self._duration.get(router) or 0.0)
+        return max(float(base or 0.0), interval * 2.5, duration * 3.0, 600.0)
 
     def set_interval(self, router, seconds):
         self._interval[router] = max(10.0, float(seconds or 300))
@@ -684,7 +719,7 @@ class GnmiRouter(threading.Thread):
         return wait
 
     def _run_columns(self):
-        """Petla: kolumny access-table -> TelemetryStore."""
+        """Petla: kolumny access-table -> TelemetryStore (adaptive)."""
         import time as _time
         try:
             from . import gnmi_columns
@@ -693,59 +728,57 @@ class GnmiRouter(threading.Thread):
             self.log("err", self.last_error)
             return
 
-        self.log("1v", "gNMI columns start (%s, co %s)"
-                 % (self.address, self.sample_interval))
-        wait = 5.0
+        interval = max(60.0, interval_seconds(self.sample_interval, 300))
+        workers = int(self.cfg.get("columns_workers", 1) or 1)
+        self.log("1v", "gNMI columns start (%s, co %.0fs, workers=%d)"
+                 % (self.address, interval, workers))
+
+        wait = min(30.0, interval)
+        cycle = 0
         while not self._stop.is_set():
             started = _time.time()
+            cycle += 1
+            params_list = []
+            self.store.begin_poll(self.router)
             try:
                 nodes = gnmi_columns.fetch(
                     self.cfg, self.address, self.logger, self.router,
                     paths=self.cfg.get("columns") or None,
                     with_qos=bool(self.cfg.get("columns_qos", True)),
                     with_flow=bool(self.cfg.get("columns_flow", True)),
+                    batch_size=int(self.cfg.get("columns_batch", 1) or 1),
+                    cycle=cycle,
                 )
                 params_list = [to_params(node) for node in nodes]
-
-                from .huawei_access import build_clients, sanitize_ipv6_prefix
-
-                fixed = 0
-                for params in params_list:
-                    nd = params.get("User IPv6 NDRA Prefix")
-                    pd = params.get("User IPv6 PD Prefix")
-                    nd_fix = sanitize_ipv6_prefix(nd)
-                    pd_fix = sanitize_ipv6_prefix(pd, fallback=nd_fix)
-                    if nd_fix != nd:
-                        params["User IPv6 NDRA Prefix"] = nd_fix
-                        fixed += 1
-                    if pd_fix != pd:
-                        params["User IPv6 PD Prefix"] = pd_fix
-                        fixed += 1
-                if fixed:
-                    self.log("e3", "prefiksy IPv6: naprawiono %d pol "
-                                   "(leasing 'Released' -> gNMI podaje /0)"
-                             % fixed)
-               # params_list = [p for p in params_list if p.get("User name")]
-                self.store.ingest_params(self.router, params_list,
-                                         source="gnmi-columns")
-                self.notifications += 1
-                self.lines += len(nodes)
-                if nodes:
-                    wait = max(30.0, interval_seconds(self.sample_interval, 300))
+                params_list = [p for p in params_list if p.get("User name")]
+                if params_list:
+                    self.store.ingest_params(self.router, params_list,
+                                             source="gnmi-columns")
+                    self.notifications += 1
+                    self.lines += len(params_list)
                     self._backoff = self.restart_delay
-                    self.log("1v", "kolumny: %d userow w %.1fs (w cache: %d)"
-                             % (len(nodes), _time.time() - started,
-                                len(self.store.users(self.router))))
                 else:
                     self.store.mark_error(self.router, "kolumny: 0 userow")
-                    wait = self._next_backoff()
-                    self.log("e1", "kolumny: 0 userow - ponowie za %.0fs" % wait)
+                    self.log("e1", "kolumny: 0 userow (cykl %d)" % cycle)
             except Exception as exc:
                 self.store.mark_error(self.router, exc)
                 self.last_error = str(exc)
+                self.log("e2", "kolumny: %s" % exc)
+            duration = _time.time() - started
+            self.store.end_poll(self.router, duration)
+
+            if params_list:
+                wait = max(interval, duration * 1.2)
+                self.log("1v", "kolumny: %d userow w %.1fs (w cache: %d), "
+                               "nastepny odczyt za %.0fs"
+                         % (len(params_list), duration,
+                            len(self.store.users(self.router)), wait))
+            else:
                 wait = self._next_backoff()
-                self.log("e2", "kolumny: %s - ponowie za %.0fs" % (exc, wait))
+                self.log("e1", "kolumny: bez danych (%.1fs) - ponowie za %.0fs"
+                         % (duration, wait))
             self._stop.wait(wait)
+
 
     def run(self):
         if self.mode == "columns":

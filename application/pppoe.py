@@ -174,9 +174,13 @@ class PPP:
 
     # ------------------------------------------------------------------ pętla
     def poll_once(self, force=False):
+        """Jeden cykl: odczyt -> cache -> porownanie -> akcje."""
         started = time.time()
         if self.db is None or self.comparator is None:
             return {"status": "error", "error": "PPP nie jest skonfigurowany"}
+
+        if self.executor is not None:
+            self.executor.reset_counters()
 
         actual, failed_routers = self.read_sessions(force=force)
         if not actual and failed_routers:
@@ -208,43 +212,14 @@ class PPP:
             except Exception as exc:
                 self.logger.log("exception", "history: %s" % exc, "PPPoE Watch")
 
-        try:
-            from .history import record as _history_record
-            _history_record(actual, self.config, self.logger)
-        except Exception as exc:
-            self.logger.log("exception", "history_db: %s" % exc, "PPPoE Watch")
-
         allow_missing = not failed_routers and not failed_sources
         if not allow_missing:
-            self.logger.display(
-                "e1",
-                "niepełne dane (routers=%s, db=%s) - bez akcji dla sierot"
-                % (failed_routers, failed_sources),
-                "PPPoE Watch",
-            )
+            self.logger.display("e1", "niepelne dane (routers=%s, db=%s) - "
+                                      "bez akcji dla sierot"
+                                % (failed_routers, failed_sources), "PPPoE Watch")
 
-        diff = self.comparator.compare(
-            actual,
-            desired,
-            allow_missing=allow_missing,
-        )
-
-        # Log zmian z routerów w trybie monitor (bez tworzenia zadań/akcji)
-        if diff.monitored:
-            self.logger.display(
-                "2v",
-                "monitor (tylko raport, bez akcji): %d różnic na routerach monitor"
-                % len(diff.monitored),
-                "PPPoE Watch",
-            )
-            for item in diff.monitored[:20]:
-                self.logger.display(
-                    "2v",
-                    "  MONITOR %s %s@%s (%s)"
-                    % (item.get("router") or "-", item.get("username"),
-                       item.get("ip"), item.get("reason")),
-                    "PPPoE Watch",
-                )
+        diff = self.comparator.compare(actual, desired,
+                                       allow_missing=allow_missing)
 
         results = []
         if self.executor is not None and diff.actions:
@@ -252,13 +227,9 @@ class PPP:
                 results = self.executor.execute_all(diff.actions) or []
             except Exception as exc:
                 self.logger.log("exception", "execute_all: %s" % exc, "PPPoE Watch")
-                results = [
-                    {
-                        "status": "error",
-                        "error": "%s: %s" % (type(exc).__name__, exc),
-                    }
-                    for _action in diff.actions
-                ]
+                results = [{"status": "error",
+                            "error": "%s: %s" % (type(exc).__name__, exc)}
+                           for _ in diff.actions]
 
         if self.state is not None:
             self.state.set_json("last_diff", diff.to_dict(), ttl=86400)
@@ -266,44 +237,51 @@ class PPP:
 
         self.last_poll = time.time()
         self.last_error = None
-        self.last_summary = diff.summary()
 
-        self.logger.display(
-            "p2",
-            "actual=%s expected=%s | %s"
-            % (len(actual), len(desired), diff.summary()),
-            "PPPoE Watch",
-        )
-
+        dead = 0
+        dead_examples = []
         for index, action in enumerate(diff.actions):
-            result = (
-                results[index]
-                if index < len(results) and isinstance(results[index], dict)
-                else {
-                    "status": "error",
-                    "error": "brak wyniku akcji z executor.execute_all()",
-                }
-            )
+            result = (results[index]
+                      if index < len(results) and isinstance(results[index], dict)
+                      else {"status": "error", "error": "brak wyniku akcji"})
             status = result.get("status", "error")
+            reason = str(result.get("reason") or "")
+
+            # dead session / duplikat / cooldown -> tylko licznik, bez logu akcji
+            if status == "skipped":
+                if reason.startswith("dead session"):
+                    dead += 1
+                    if self.verbose and len(dead_examples) < 5:
+                        dead_examples.append("%s@%s" % (action.username, action.ip))
+                elif self.verbose:
+                    self.logger.display("2v", "pominieto %s %s@%s (%s)"
+                                        % (action.kind, action.username,
+                                           action.ip, reason), "PPPoE Watch")
+                continue
+
             if status == "reported":
                 continue
 
-            level = "p2" if status == "ok" else ("e3" if status == "skipped" else "e2")
-            self.logger.display(
-                level,
-                "AKCJA %s %s@%s router=%s -> %s | powod: %s"
-                % (
-                    action.kind,
-                    action.username,
-                    action.ip,
-                    action.router or "-",
-                    status,
-                    action.reason or "-",
-                ),
-                "PPPoE Watch",
-            )
+            level = "p2" if status == "ok" else "e2"
+            self.logger.display(level, "AKCJA %s@%s ip=%s router=%s -> %s | powod: %s"
+                                % (action.kind, action.username, action.ip,
+                                   action.router or "-", status,
+                                   action.reason or "-"), "PPPoE Watch")
             if result.get("error"):
-                self.logger.display("e2", "  blad: %s" % result["error"], "PPPoE Watch")
+                self.logger.display("e2", "  blad: %s" % result["error"],
+                                    "PPPoE Watch")
+
+        if dead:
+            self.logger.display("2v" if self.verbose else "e3",
+                                "dead session: pomieto %d akcji (bez wysylki)%s"
+                                % (dead, (", np. " + ", ".join(dead_examples))
+                                   if dead_examples else ""), "PPPoE Watch")
+
+        self.last_summary = diff.summary() + (" dead=%d" % dead if dead else "")
+
+        self.logger.display("p2", "actual=%s expected=%s | %s"
+                            % (len(actual), len(desired), self.last_summary),
+                            "PPPoE Watch")
 
         if self.verbose and diff.ignored:
             counts = {}
@@ -311,39 +289,21 @@ class PPP:
                 key = item.get("reason") or "bez reguly"
                 counts[key] = counts.get(key, 0) + 1
             parts = ["%s=%s" % (k, v) for k, v in sorted(counts.items())]
-            self.logger.display(
-                "2v",
-                "bez akcji (%s sesji): %s" % (len(diff.ignored), ", ".join(parts)),
-                "PPPoE Watch",
-            )
+            self.logger.display("2v", "bez akcji (%s sesji): %s"
+                                % (len(diff.ignored), ", ".join(parts)),
+                                "PPPoE Watch")
 
         if self.verbose and diff.missing:
             self.logger.display("2v", "nieaktywne w cache: %s" % len(diff.missing),
                                 "PPPoE Watch")
 
-        if diff.reported_orphans:
-            self.logger.display(
-                "2v" if self.verbose else "e3",
-                "osierocone (raport, bez akcji): %s" % len(diff.reported_orphans),
-                "PPPoE Watch",
-            )
-
-        return {
-            "status": "ok",
-            "summary": diff.summary(),
-            "actions": results,
-            "monitored": len(diff.monitored),
-            "actual": len(actual),
-            "expected": len(desired),
-            "failed_routers": failed_routers,
-            "failed_sources": failed_sources,
-            "offline": len(diff.missing),
-            "orphaned": len(diff.orphaned),
-            "orphan_policy": diff.orphan_policy,
-            "ignored": len(diff.ignored),
-            "duration_ms": int((time.time() - started) * 1000),
-        }
-
+        return {"status": "ok", "summary": self.last_summary,
+                "actions": results, "actual": len(actual), "expected": len(desired),
+                "failed_routers": failed_routers, "failed_sources": failed_sources,
+                "offline": len(diff.missing), "orphaned": len(diff.orphaned),
+                "orphan_policy": diff.orphan_policy,
+                "ignored": len(diff.ignored), "dead": dead,
+                "duration_ms": int((time.time() - started) * 1000)}
     def pppoe_watch(self):
         self.initialize()
         self.logger.display("1v", "PPPoE WATCH started", "PPPoE Watch")

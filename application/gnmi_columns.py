@@ -260,31 +260,33 @@ def _classify(stderr):
     if "connection refused" in low or "no such host" in low or "connect:" in low:
         return "CONNECT"
     return "OTHER"
+def _merge_into(target, part):
+    for index, tree in part.items():
+        _deep_merge(target.setdefault(index, {}), [], tree)
+DEFAULT_BATCH = 1
 
-def fetch_column(cfg, address, column, logger=None, name="", timeout=None):
-    """Jedno zadanie 'get' po kolumne/grupe -> {index: drzewo}.
 
-    Przy bledzie loguje CZTERY ostatnie linie stderr (a nie tylko ostatnia),
-    z krotkim kodem przyczyny: AUTH | SESSIONS | FLAG | SIZE | TIMEOUT | PATH | EMPTY.
-    """
-    path = TABLE_PATH + "/" + column.strip("/")
-    cmd = _base_cmd(cfg, address) + ["get", "--path", path]
-    env = _env(cfg)
-    limit = timeout or int(_timeout_seconds(cfg) + 60)
+def fetch_columns(cfg, address, columns, logger=None, name="", timeout=None):
+    """Kilka kolumn w JEDNYM zapytaniu gnmic (mniej sesji/handshake'ow)."""
+    columns = [c.strip("/") for c in (columns or []) if str(c).strip()]
+    if not columns:
+        return {}
+    if len(columns) == 1:
+        return fetch_column(cfg, address, columns[0], logger, name)
 
+    cmd = _base_cmd(cfg, address) + ["get"]
+    for column in columns:
+        cmd += ["--path", TABLE_PATH + "/" + column]
+
+    limit = timeout or (int(re.sub(r"[^0-9]", "", str(
+        cfg.get("columns_timeout") or cfg.get("timeout") or "120")) or 120) + 60)
     started = time.time()
     proc = subprocess.run(cmd, capture_output=True, text=True,
-                          timeout=limit, env=env)
+                          timeout=limit, env=_env(cfg))
     lasted = time.time() - started
-
     if proc.returncode != 0:
-        lines = [l.strip() for l in (proc.stderr or "").splitlines() if l.strip()]
-        tail = " | ".join(lines[-4:]) if lines else "rc=%s" % proc.returncode
-        kind = _classify(proc.stderr)
-        if logger is not None:
-            logger.display("e3", "kolumna %s: [%s] %s (%.1fs)"
-                           % (column, kind, tail[:400], lasted), name or None)
-        raise ColumnError("[%s] %s" % (kind, tail))
+        tail = (proc.stderr or "").strip().splitlines()
+        raise ColumnError(tail[-1] if tail else "rc=%s" % proc.returncode)
 
     try:
         payload = json.loads(proc.stdout)
@@ -294,102 +296,73 @@ def fetch_column(cfg, address, column, logger=None, name="", timeout=None):
     merged = {}
     _parse_payload(payload, merged)
     if logger is not None:
-        logger.display("2v", "kolumna %-56s %5d wpisow %6.2f MB %5.1fs"
-                       % (column, len(merged),
+        logger.display("2v", "batch %-2d kolumn %5d wpisow %6.2f MB %5.1fs"
+                       % (len(columns), len(merged),
                           len(proc.stdout) / 1024.0 / 1024.0, lasted),
                        name or None)
     return merged
 
-def _merge_into(target, part):
-    for index, tree in part.items():
-        _deep_merge(target.setdefault(index, {}), [], tree)
 
 def fetch(cfg, address, logger=None, name="", paths=None,
           with_qos=True, with_flow=True, allow_flow_group=True,
-          keep_empty=False, workers=None, preflight=True):
+          keep_empty=False, batch_size=DEFAULT_BATCH, cycle=0):
     """Pelna tabela -> lista dictow (ksztalt jak pojedynczy 'get').
 
-    preflight=True: najpierw 1 tania kolumna. AUTH/SESSIONS/CONNECT/FLAG
-    -> przerywamy natychmiast (bez 49 identycznych bledow).
+    batch_size   - ile kolumn pakowac w jedno zapytanie (1 = pojedynczo)
+    cycle        - numer cyklu (do columns_flow_every / columns_qos_every)
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     cfg = cfg or {}
     name = name or cfg.get("name") or "gnmi"
     paths = list(paths or cfg.get("columns") or CORE_PATHS)
-    if with_qos:
+
+    qos_every = max(1, int(cfg.get("columns_qos_every", 1) or 1))
+    if with_qos and (cycle % qos_every == 0):
         paths += list(QOS_PATHS)
 
-    workers = int(workers or cfg.get("columns_workers") or 3)
-    workers = max(1, min(workers, 6))
-
+    batch_size = max(1, int(batch_size or DEFAULT_BATCH))
     merged, errors = {}, []
 
-    # --- preflight: 1 kolumna, 5 typow bledow krytycznych ---
-    if preflight:
-        probe_col = "access-interface"
-        try:
-            _merge_into(merged, fetch_column(cfg, address, probe_col,
-                                             logger, name))
-            paths = [p for p in paths if p != probe_col]
-        except ColumnError as exc:
-            kind = str(exc)[1:str(exc).find("]")] if str(exc).startswith("[") else "OTHER"
-            if kind in ("AUTH", "SESSIONS", "CONNECT", "FLAG"):
-                hint = {
-                    "AUTH": "haslo: GNMIC_PASSWORD / MPAGR_GNMI_PASSWORD "
-                            "lub konto grpc-mng na routerze",
-                    "SESSIONS": "limit sesji gRPC: display grpc session ; "
-                                "reset grpc session all ; zmniejsz "
-                                "gnmi.columns_workers",
-                    "CONNECT": "adres/port 57400 lub firewall",
-                    "FLAG": "twoja wersja gnmic nie zna ktorejs flagi "
-                            "(-max-msg-size? -timeout?) - sprawdz: gnmic --version",
-                }[kind]
-                if logger is not None:
-                    logger.display("err", "%s: preflight nie przeszedl [%s] - %s"
-                                   % (name, kind, hint), name)
-                raise ColumnError("preflight [%s]: aborted" % kind)
-            errors.append("%s: %s" % (probe_col, exc))
-
-    def _one(column):
-        try:
-            return column, fetch_column(cfg, address, column, logger, name), None
-        except ColumnError as exc:
-            return column, None, str(exc)
-
-    def _drain(items):
-        if workers <= 1:
-            for column in items:
-                c, part, err = _one(column)
-                if part:
-                    _merge_into(merged, part)
-                else:
-                    errors.append("%s: %s" % (c, err))
-            return
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = [ex.submit(_one, c) for c in items]
-            for fut in as_completed(futures):
-                c, part, err = fut.result()
-                if part:
-                    _merge_into(merged, part)
-                else:
-                    errors.append("%s: %s" % (c, err))
-
-    _drain(paths)
-
-    if with_flow:
-        grouped = False
-        if allow_flow_group:
+    # --- kolumny podstawowe
+    if batch_size > 1:
+        for i in range(0, len(paths), batch_size):
+            chunk = paths[i:i + batch_size]
             try:
-                _merge_into(merged, fetch_column(cfg, address, FLOW_GROUP,
-                                                 logger, name))
-                grouped = True
+                _merge_into(merged, fetch_columns(cfg, address, chunk, logger, name))
+                continue
             except ColumnError as exc:
                 if logger is not None:
-                    logger.display("e3", "grupa %s nie przeszla -> 16 lisci (%s)"
-                                   % (FLOW_GROUP, str(exc)[:120]), name)
-        if not grouped:
-            _drain(list(FLOW_PATHS))
+                    logger.display("e3", "batch %d kolumn nie przeszedl (%s) "
+                                         "-> pojedynczo" % (len(chunk), exc), name)
+            for column in chunk:
+                try:
+                    _merge_into(merged, fetch_column(cfg, address, column,
+                                                     logger, name))
+                except ColumnError as exc:
+                    errors.append("%s: %s" % (column, exc))
+    else:
+        for column in paths:
+            try:
+                _merge_into(merged, fetch_column(cfg, address, column, logger, name))
+            except ColumnError as exc:
+                errors.append("%s: %s" % (column, exc))
+
+    # --- liczniki (najciezsza czesc: ~10 MB) z kadencja
+    flow_every = max(1, int(cfg.get("columns_flow_every", 1) or 1))
+    do_flow = with_flow and (cycle % flow_every == 0)
+    if do_flow and allow_flow_group:
+        try:
+            _merge_into(merged, fetch_column(cfg, address, FLOW_GROUP, logger, name))
+        except ColumnError:
+            if logger is not None:
+                logger.display("e3", "grupa %s nie przeszla -> 16 lisci"
+                               % FLOW_GROUP, name)
+            allow_flow_group = False
+    if do_flow and not allow_flow_group:
+        for column in FLOW_PATHS:
+            try:
+                _merge_into(merged, fetch_column(cfg, address, column, logger, name))
+            except ColumnError as exc:
+                errors.append("%s: %s" % (column, exc))
 
     nodes = []
     for index in sorted(merged):
@@ -403,10 +376,11 @@ def fetch(cfg, address, logger=None, name="", paths=None,
         nodes.append(tree)
 
     if logger is not None:
-        logger.display("1v", "kolumny: %d userow, %d bledow (workers=%d)"
-                       % (len(nodes), len(errors), workers), name)
+        logger.display("1v", "kolumny: %d userow, %d bledow (workers=%s, batch=%s)"
+                       % (len(nodes), len(errors),
+                          cfg.get("columns_workers", 1), batch_size), name)
         for item in errors[:5]:
-            logger.display("e3", "  %s" % item[:200], name)
+            logger.display("e3", "  %s" % item[:180], name)
     return nodes
 
 # ------------------------------------------------------------------ selftest
