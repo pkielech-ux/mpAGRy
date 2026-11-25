@@ -1,14 +1,19 @@
-"""Serce systemu: DeepDiff -> decyzja COA / Disconnect / ignoruj.
+"""application/compare.py
 
-v30:
-  * adresy zastepcze (0.0.0.0, 255.255.255.255, 127.0.0.1, multicast/reserved)
-    sa pomijane w porownaniu - wczesniej wiele sesji "sklejalo sie" pod jednym
-    kluczem 255.255.255.255 i generowalo Disconnect, ktory zawsze konczyl sie
-    NAK 503/201,
-  * zmiana band dla klienta zablokowanego (started=False) lub gdy router trzyma
-    rate z listy block_rates (domyslnie 32/32, 64/64) NIE generuje CoA -
-    to profil blokady, nie rozjazd taryfy,
-  * disconnect dla zmiany pppoe_ip tylko gdy oba adresy sa uzyteczne.
+Serce systemu: DeepDiff/whitelist -> decyzja CoA / Disconnect / ignoruj.
+
+Reguly (v32):
+  A) zmiana band (predkosc)             -> CoA-Request
+  B) zmiana IPv4                        -> Disconnect-Request
+  C) zmiana IPv6 / IPv6-PD / username   -> Disconnect-Request (reconnect_on)
+  D) IPv6 puste po JEDNEJ stronie       -> NIC (klient tylko v4 albo brak
+                                           NDRA w gNMI/accel) - liczone jako
+                                           "ignored: brak IPv6 po jednej stronie"
+  E) reszta zmian                       -> ignorowane (log verbose)
+  F) sesja na routerze bez odpowiednika w DB -> wg orphan_policy (+ guard)
+
+Porownujemy WYLACZNIE pola biznesowe (whitelist), wiec nowe pola modelu
+(inbound_if, started_at, rates, session_id) nie generuja falszywych zmian.
 """
 from __future__ import annotations
 
@@ -17,24 +22,14 @@ import re
 import time
 from dataclasses import dataclass, field
 
+from .client import normalize_band, normalize_ip4, normalize_ip6_prefix
 from .logger import Logger
 
 FIELD_RE = re.compile(r"root\['([^']+)'\]")
 
-VOLATILE = {
-    "client_id", "iface", "mac", "state", "description",
-    "rx_bytes", "tx_bytes", "rx_pkts", "tx_pkts", "uptime",
-    "started", "canceled", "renounced", "firewall",
-    "router", "src", "id", "pppoe_ip",
-}
-
-PLACEHOLDER_IPS = frozenset({
-    "", "-", "none", "n/a", "null",
-    "0.0.0.0", "255.255.255.255", "127.0.0.1",
-    "::", "::1",
-})
-
-DEFAULT_BLOCK_RATES = ("32/32", "64/64")
+# pola biznesowe porownywane miedzy routerem (actual) a baza (desired)
+COMPARE_FIELDS = ("pppoe_ip", "pppoe_ip6", "pppoe_ip6_dp", "band", "username")
+IPV6_FIELDS = ("pppoe_ip6", "pppoe_ip6_dp")
 
 
 @dataclass
@@ -55,7 +50,7 @@ class Action:
         return {
             "kind": self.kind, "username": self.username, "ip": self.ip,
             "router": self.router, "reason": self.reason,
-            "down": self.down, "up": self.up,
+            "down": self.down, "up": self.up, "session_id": self.session_id,
         }
 
     def __repr__(self):
@@ -72,27 +67,23 @@ class Diff:
         self.blocked_reason: str | None = None
         self.reported_orphans: list = []
         self.orphan_policy: str = "report"
+        self.skipped_ipv6: int = 0
+
+    # ------------------------------------------------------------------ dedupe
+    @staticmethod
+    def _key(action):
+        return (str(action.kind or "").lower(),
+                str(action.router or "").lower(),
+                str(action.ip or "").lower(),
+                str(action.username or "").lower(),
+                action.down, action.up)
 
     def add(self, action: Action):
-        key = (
-            action.kind,
-            str(action.router or "").lower(),
-            str(action.ip or "").lower(),
-            str(action.username or "").lower(),
-            action.down,
-            action.up,
-        )
-        for existing in self.actions:
-            if (
-                existing.kind,
-                str(existing.router or "").lower(),
-                str(existing.ip or "").lower(),
-                str(existing.username or "").lower(),
-                existing.down,
-                existing.up,
-            ) == key:
-                return
+        key = self._key(action)
+        if any(self._key(existing) == key for existing in self.actions):
+            return self
         self.actions.append(action)
+        return self
 
     def to_dict(self):
         return {
@@ -104,15 +95,18 @@ class Diff:
             "missing_count": len(self.missing),
             "orphaned_count": len(self.orphaned),
             "reported_orphans": len(self.reported_orphans),
+            "skipped_ipv6": self.skipped_ipv6,
             "blocked_reason": self.blocked_reason,
         }
 
     def summary(self) -> str:
         coa = sum(1 for a in self.actions if a.kind == "coa")
         dis = sum(1 for a in self.actions if a.kind == "disconnect")
-        return (f"coa={coa} disconnect={dis} ignored={len(self.ignored)} "
-                f"missing_db={len(self.missing)} orphaned={len(self.orphaned)}"
-                + (f" BLOCKED:{self.blocked_reason}" if self.blocked_reason else ""))
+        text = (f"coa={coa} disconnect={dis} ignored={len(self.ignored)} "
+                f"missing_db={len(self.missing)} orphaned={len(self.orphaned)}")
+        if self.blocked_reason:
+            text += f" BLOCKED:{self.blocked_reason}"
+        return text
 
 
 class Comparator:
@@ -120,12 +114,13 @@ class Comparator:
         self.config = config or {}
         self.logger = logger or Logger()
         cfg = (config or {}).get("pppoe", {}) or {}
-        self.reconnect_on = set(cfg.get("reconnect_on",
-                                       ["pppoe_ip6", "pppoe_ip6_dp", "username"]))
+        self.reconnect_on = set(cfg.get("reconnect_on")
+                                or ["pppoe_ip6", "pppoe_ip6_dp", "username"])
         policy = str(cfg.get("orphan_policy")
-                     or ("terminate" if cfg.get("disconnect_missing", False)
-                         else "report")).lower()
-        self.orphan_policy = policy if policy in ("report", "terminate", "ignore") else "report"
+                     or ("terminate" if cfg.get("disconnect_missing") else "report")
+                     ).lower()
+        self.orphan_policy = policy if policy in ("report", "terminate", "ignore") \
+            else "report"
         self.disconnect_missing = self.orphan_policy == "terminate"
         self.coa_min_uptime = int(cfg.get("coa_min_uptime", 0))
         self.min_uptime = int(cfg.get("min_uptime", 300))
@@ -133,86 +128,69 @@ class Comparator:
         self.guard_enabled = bool(guard.get("enabled", True))
         self.guard_max = int(guard.get("max_actions", 25))
         self.guard_ratio = float(guard.get("max_ratio", 0.30))
-        self.block_rates = {str(x).strip() for x in
-                            (cfg.get("block_rates") or DEFAULT_BLOCK_RATES)}
 
     # ------------------------------------------------------------------ narzedzia
     @staticmethod
-    def _import_deepdiff():
-        try:
-            from deepdiff import DeepDiff
-            return DeepDiff
-        except ImportError as exc:
-            raise RuntimeError("Brak biblioteki deepdiff - pip install deepdiff") from exc
+    def _norm4(value):
+        return normalize_ip4(value)
 
     @staticmethod
     def _norm6(value):
-        if value in (None, ""):
-            return None
-        text = str(value).strip().lower()
-        if text in PLACEHOLDER_IPS:
-            return None
-        try:
-            return str(ipaddress.ip_network(text, strict=False))
-        except ValueError:
-            return text
-
-    @staticmethod
-    def _norm4(value):
-        """Uzyteczny IPv4 albo None (adresy zastepcze sa odrzucane)."""
-        if value in (None, ""):
-            return None
-        text = str(value).strip()
-        if text.lower() in PLACEHOLDER_IPS:
-            return None
-        text = text.split("/", 1)[0]
-        try:
-            addr = ipaddress.IPv4Address(text)
-        except ValueError:
-            return None
-        if addr.is_unspecified or addr.is_multicast or addr.is_reserved \
-                or addr.is_loopback or addr.is_link_local:
-            return None
-        return str(addr)
+        return normalize_ip6_prefix(value)
 
     @staticmethod
     def _norm_band(value):
-        if value in (None, ""):
-            return None
-        try:
-            down, up = str(value).strip().split("/", 1)
-            return "%s/%s" % (int(float(down)), int(float(up)))
-        except (ValueError, TypeError):
-            return str(value).strip()
+        return normalize_band(value)
 
-    def _comparable(self, client):
+    def _comparable(self, client) -> dict:
+        """WYLACZNIE pola biznesowe - brak wplywu nowych pol modelu."""
+        if isinstance(client, dict):
+            get = client.get
+        else:
+            get = lambda name, default=None: getattr(client, name, default)
         return {
-            "username": str(getattr(client, "username", "") or "").strip().lower(),
-            "pppoe_ip": self._norm4(getattr(client, "pppoe_ip", None)),
-            "pppoe_ip6": self._norm6(getattr(client, "pppoe_ip6", None)),
-            "pppoe_ip6_dp": self._norm6(getattr(client, "pppoe_ip6_dp", None)),
-            "band": self._norm_band(getattr(client, "band", None)),
+            "username": str(get("username") or "").strip().lower(),
+            "pppoe_ip": self._norm4(get("pppoe_ip")),
+            "pppoe_ip6": self._norm6(get("pppoe_ip6")),
+            "pppoe_ip6_dp": self._norm6(get("pppoe_ip6_dp")),
+            "band": self._norm_band(get("band")),
         }
 
     def _canonical_clients(self, clients):
-        """Ujednolica klucze IP; sesje bez uzytecznego IPv4 sa pomijane."""
-        result, dropped = {}, 0
+        result = {}
         for key, client in (clients or {}).items():
-            ip = self._norm4(getattr(client, "pppoe_ip", None))
-            if ip is None:
-                ip = self._norm4(key)
-            if ip is None:
-                dropped += 1
-                continue
-            result[ip] = client
-        if dropped and self.logger.verbose:
-            self.logger.display("2v", "pomijam %d sesji bez uzytecznego IPv4"
-                                % dropped, "COMPARE")
+            ip = self._norm4(getattr(client, "pppoe_ip", None)
+                             if not isinstance(client, dict)
+                             else client.get("pppoe_ip"))
+            result[ip or str(key).strip().lower()] = client
         return result
 
+    @staticmethod
+    def _uptime(client):
+        try:
+            value = (client.get("uptime") if isinstance(client, dict)
+                     else getattr(client, "uptime", None))
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _router_of(client):
+        return (client.get("router") if isinstance(client, dict)
+                else getattr(client, "router", None))
+
+    @staticmethod
+    def _username_of(client):
+        return (client.get("username") if isinstance(client, dict)
+                else getattr(client, "username", "")) or ""
+
+    @staticmethod
+    def _src_of(client):
+        return (client.get("src") if isinstance(client, dict)
+                else getattr(client, "src", "")) or ""
+
     # ------------------------------------------------------------------ glowna logika
-    def compare(self, actual, desired, allow_missing=True):
-        self._import_deepdiff()
+    def compare(self, actual, desired, allow_missing=True) -> Diff:
         diff = Diff()
         diff.orphan_policy = self.orphan_policy
 
@@ -225,10 +203,11 @@ class Comparator:
         actual_left = actual_keys - desired_keys
         desired_left = desired_keys - actual_keys
 
+        # przy zmianie IPv4 dopasuj sesje po loginie (tylko gdy login unikalny)
         def login_index(clients):
             index = {}
             for ip, client in clients.items():
-                login = str(getattr(client, "username", "") or "").strip().lower()
+                login = str(self._username_of(client) or "").strip().lower()
                 if login:
                     index.setdefault(login, []).append(ip)
             return index
@@ -236,10 +215,8 @@ class Comparator:
         actual_logins = login_index(actual)
         desired_logins = login_index(desired)
         paired = []
-
         for login in sorted(set(actual_logins) & set(desired_logins)):
-            old_ips = actual_logins[login]
-            new_ips = desired_logins[login]
+            old_ips, new_ips = actual_logins[login], desired_logins[login]
             if len(old_ips) != 1 or len(new_ips) != 1:
                 continue
             old_ip, new_ip = old_ips[0], new_ips[0]
@@ -256,12 +233,12 @@ class Comparator:
         for old_ip, old_client, new_client in paired:
             self._compare_pair(old_ip, old_client, new_client, diff)
 
+        # sesje na routerze bez odpowiednika w zrodlach DB
         orphaned = sorted(actual_left)
-        diff.orphaned = [
-            {"ip": ip, "username": getattr(actual[ip], "username", ""),
-             "router": getattr(actual[ip], "router", None)}
-            for ip in orphaned
-        ]
+        diff.orphaned = [{"ip": ip,
+                          "username": self._username_of(actual[ip]),
+                          "router": self._router_of(actual[ip])}
+                         for ip in orphaned]
 
         if orphaned:
             if not allow_missing:
@@ -271,118 +248,143 @@ class Comparator:
                 diff.reported_orphans = diff.orphaned[:200]
             elif self.orphan_policy == "terminate":
                 too_many = len(orphaned) > self.guard_max
-                too_large_ratio = len(orphaned) > self.guard_ratio * max(1, len(actual))
-                if self.guard_enabled and (too_many or too_large_ratio):
+                too_big = len(orphaned) > self.guard_ratio * max(1, len(actual))
+                if self.guard_enabled and (too_many or too_big):
                     diff.blocked_reason = ("guard: %s sierot z %s sesji"
                                            % (len(orphaned), len(actual)))
                     self.logger.display("e1", diff.blocked_reason, "COMPARE")
                 else:
                     for ip in orphaned:
                         client = actual[ip]
-                        diff.add(Action("disconnect",
-                                        getattr(client, "username", ""), ip,
-                                        getattr(client, "router", None),
-                                        "sesja nie wystepuje w zrodlach DB"))
+                        diff.add(Action("disconnect", self._username_of(client),
+                                        ip, self._router_of(client),
+                                        "sesja nie wystepuje w zrodlach DB",
+                                        sources=[self._src_of(client)]))
 
         for ip in sorted(desired_left):
             client = desired[ip]
             diff.missing.append({"ip": ip,
-                                 "username": getattr(client, "username", ""),
-                                 "src": getattr(client, "src", None)})
+                                 "username": self._username_of(client),
+                                 "src": self._src_of(client)})
 
+        # disconnect ma priorytet nad CoA dla tej samej sesji
         disconnected = {a.ip for a in diff.actions if a.kind == "disconnect"}
         diff.actions = [a for a in diff.actions
                         if not (a.kind == "coa" and a.ip in disconnected)]
+
+        if diff.skipped_ipv6 and self.logger.verbose:
+            self.logger.display(
+                "2v", "IPv6: pomijam porownanie dla %d sesji "
+                      "(brak wartosci po jednej stronie)" % diff.skipped_ipv6,
+                "COMPARE")
         return diff
 
-    def _compare_pair(self, ip, old, new, diff):
+    # ------------------------------------------------------------------ para sesji
+    def _compare_pair(self, ip, old, new, diff: Diff):
         left = self._comparable(old)
         right = self._comparable(new)
 
-        # brak IPv4 po ktorejkolwiek stronie - nie porownujemy tego pola
-        if left.get("pppoe_ip") is None or right.get("pppoe_ip") is None:
-            left.pop("pppoe_ip", None)
-            right.pop("pppoe_ip", None)
-
-        if left["band"] is None or right["band"] is None:
+        # brak danych o predkosci po jednej stronie - nie porownujemy band
+        if left.get("band") is None or right.get("band") is None:
             left.pop("band", None)
             right.pop("band", None)
 
-        fields = [f for f in left if f in right and left[f] != right[f]]
+        fields = [name for name in COMPARE_FIELDS
+                  if name in left and name in right
+                  and left[name] != right[name]]
         if not fields:
             return
 
-        item = {"ip": ip, "username": getattr(new, "username", ""),
+        item = {"ip": ip, "username": self._username_of(new),
                 "fields": sorted(fields)}
         diff.changed.append(item)
 
-        reconnect_fields = {"pppoe_ip", "pppoe_ip6", "pppoe_ip6_dp", "username"}
+        uptime = self._uptime(old)
+        router = self._router_of(old)
 
-        for field in ("pppoe_ip", "pppoe_ip6", "pppoe_ip6_dp", "username"):
-            if field not in fields:
-                continue
-            if field != "pppoe_ip" and field not in self.reconnect_on:
-                continue
-            if field not in reconnect_fields:
-                continue
+        def young(limit):
+            return bool(limit) and bool(uptime) and uptime < limit
 
-            try:
-                uptime = int(getattr(old, "uptime", 0) or 0)
-            except (TypeError, ValueError):
-                uptime = 0
+        def ignore(reason):
+            diff.ignored.append({**item, "reason": reason})
 
-            if uptime and uptime < self.min_uptime:
-                diff.ignored.append({**item,
-                                     "reason": "young session (%ss < %ss)"
-                                               % (uptime, self.min_uptime)})
+        # --- A) IPv4: disconnect (priorytet)
+        if "pppoe_ip" in fields:
+            if young(self.min_uptime):
+                ignore("young session (%ss < %ss)" % (uptime, self.min_uptime))
                 return
-
-            diff.add(Action("disconnect", getattr(new, "username", ""), ip,
-                            getattr(old, "router", None), "zmiana %s" % field,
-                            old=left, new=right,
-                            session_id=getattr(old, "session_id", None)))
+            diff.add(Action("disconnect", self._username_of(new), ip, router,
+                            "zmiana pppoe_ip", old=left, new=right,
+                            sources=[self._src_of(new)]))
             return
 
+        # --- B) username: disconnect (reconnect_on)
+        if "username" in fields and "username" in self.reconnect_on:
+            if young(self.min_uptime):
+                ignore("young session (%ss < %ss)" % (uptime, self.min_uptime))
+                return
+            diff.add(Action("disconnect", self._username_of(new), ip, router,
+                            "zmiana username", old=left, new=right,
+                            sources=[self._src_of(new)]))
+            return
+
+        # --- C) IPv6 / PD: TYLKO gdy obie strony maja wartosc
+        for name in IPV6_FIELDS:
+            if name not in fields:
+                continue
+            old_value, new_value = left.get(name), right.get(name)
+            if not old_value or not new_value:
+                # klient ma tylko IPv4 (accel) albo gNMI nie podal NDRA -
+                # to NIE jest zmiana adresacji, nie rozlaczamy
+                diff.skipped_ipv6 += 1
+                ignore("brak IPv6 po jednej stronie (%s)" % name)
+                continue
+            if name not in self.reconnect_on:
+                ignore("zmiana %s poza reconnect_on" % name)
+                continue
+            if young(self.min_uptime):
+                ignore("young session (%ss < %ss)" % (uptime, self.min_uptime))
+                return
+            diff.add(Action("disconnect", self._username_of(new), ip, router,
+                            "zmiana %s" % name, old=left, new=right,
+                            sources=[self._src_of(new)]))
+            return
+
+        # --- D) band: CoA
         if "band" in fields:
-            old_band = left.get("band")
-            new_band = right.get("band")
-
-            # ZABLOKOWANY klient (started=False): router trzyma profil blokady
-            # (32/32, 64/64). NIE wysylamy CoA — przywrocilibysmy pelna
-            # predkosc zablokowanemu klientowi.
-            if getattr(new, "started", None) is False:
-                diff.ignored.append({
-                    **item,
-                    "reason": "klient zablokowany (started=False) - bez CoA",
-                })
+            router_kind = str(
+                (old.get("router_kind") if isinstance(old, dict)
+                 else getattr(old, "router_kind", "")) or "").lower()
+            started = (new.get("started") if isinstance(new, dict)
+                       else getattr(new, "started", None))
+            if router_kind == "accel" and started is False:
+                ignore("klient zablokowany (profil 64/64) - bez CoA")
                 return
 
-            # UWAGA: profil blokady w routerze (old.band in block_rates) przy
-            # started=True to zdarzenie ODBLOKOWANIA — chcemy CoA, zeby
-            # przywrocic taryfe. Wczesniejszy warunek "blocked_actual"
-            # blokowal ten przypadek — usuniety.
-            try:
-                down, up = (int(float(v)) for v in str(new_band).split("/", 1))
-            except (TypeError, ValueError):
-                diff.ignored.append({**item,
-                                     "reason": "brak poprawnych wartosci band"})
+            down, up = self._band_pair(right.get("band"))
+            if down is None or up is None:
+                ignore("brak poprawnych wartosci band")
                 return
-
-            try:
-                uptime = int(getattr(old, "uptime", 0) or 0)
-            except (TypeError, ValueError):
-                uptime = 0
-
-            if self.coa_min_uptime and uptime and uptime < self.coa_min_uptime:
-                diff.ignored.append({**item, "reason": "young session (%ss)" % uptime})
+            if young(self.coa_min_uptime):
+                ignore("young session (%ss)" % uptime)
                 return
-
-            diff.add(Action("coa", getattr(new, "username", ""), ip,
-                            getattr(old, "router", None),
-                            "band %s -> %s" % (old_band, new_band),
+            diff.add(Action("coa", self._username_of(new), ip, router,
+                            "band %s -> %s" % (left.get("band"),
+                                               right.get("band")),
                             down=down, up=up,
-                            old={"band": old_band}, new={"band": new_band},
-                            session_id=getattr(old, "session_id", None)))
+                            old={"band": left.get("band")},
+                            new={"band": right.get("band")},
+                            sources=[self._src_of(new)]))
             return
 
-        diff.ignored.append({**item, "reason": "brak reguły dla zmiany"})
+        ignore("brak reguly dla zmiany")
+
+    @staticmethod
+    def _band_pair(value):
+        if not value:
+            return None, None
+        try:
+            down, up = str(value).split("/")[:2]
+            return int(float(down)), int(float(up))
+        except (TypeError, ValueError):
+            return None, None

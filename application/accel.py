@@ -2,18 +2,18 @@
 
 Soft-routery accel-ppp: klient telnet + router w modelu MPAGR.
 
-Poprawki (v30):
-  * "Address cannot be empty": host wyliczany z host/host_template/number
-    albo z numeru w nazwie routera (agr30 -> 30). Gdy nadal brak - czytelny
-    blad per router, bez wywalania calej puli.
-  * licznik pominetych sesji: "telnet: N sesji, M pominietych (bez IPv4)"
-  * fetch_mode / fetch_source ("telnet") - widoczne w statusie i logu
-  * inbound-if zapisywany w modelu (statystyki per interfejs)
-  * sesja bez IPv6 jest POPRAWNIE dodawana (puste ip6 -> None)
-  * uptime "58.12:41:32" -> sekundy, liczniki z pol *-raw
+Poprawki (v32):
+  * parse_sessions(): puste komorki (ip6 / ip6-dp / rate-limit) NIE przesuwaja
+    kolumn - sesja z samym IPv4 jest poprawnie importowana.
+  * licznik "telnet: N sesji, M pominietych (bez IPv4)"
+  * inbound_if (vlanXXXX) zapisywany w modelu -> statystyki per interfejs
+  * "Address cannot be empty": host z host/host_template/number/nazwy (agr30),
+    brak hosta = czytelny blad per router, pula dziala dalej
+  * fetch_mode / fetch_source = "telnet" (widoczne w statusie)
+  * uptime "58.12:41:32" -> sekundy; liczniki z *-raw
 
 CLI:
-  python3 -m application.accel --probe 172.31.8.30 [--dump] [--port 55200]
+  python3 -m application.accel --probe 172.31.8.30 [--dump]
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import socket
 import sys
 import time
 
-from .client import ClientPPPoE, normalize_ip6_prefix
+from .client import ClientPPPoE, normalize_ip6_prefix, normalize_ip4
 from .logger import Logger
 
 IAC = 0xFF
@@ -34,11 +34,11 @@ LOGIN_RE = re.compile(r"(?i)(username|login)\s*:\s*$")
 PASSWORD_RE = re.compile(r"(?i)password\s*:\s*$")
 CONFIRM_RE = re.compile(
     r"(?i)\[y/n\]|\(y/n\)|\(yes/no\)|are you sure|continue\?|proceed\?|confirm")
+IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
 FIELD_ALIASES = {
     "ifname": "ifname", "interface": "ifname", "if": "ifname", "intf": "ifname",
-    "inbound-if": "inbound_if", "inbound_if": "inbound_if",
-    "in-if": "inbound_if", "outbound-if": "outbound_if",
+    "inbound-if": "inbound_if", "inbound_if": "inbound_if", "in-if": "inbound_if",
     "username": "username", "user": "username", "login": "username",
     "name": "username",
     "calling-sid": "mac", "calling_sid": "mac", "callingstationid": "mac",
@@ -85,18 +85,6 @@ def strip_telnet(data: bytes) -> bytes:
         out.append(byte)
         index += 1
     return bytes(out)
-
-
-def norm4(value):
-    if value is None:
-        return None
-    text = str(value).strip().split("/")[0]
-    if text in ("", "-", "0.0.0.0", "n/a", "255.255.255.255"):
-        return None
-    try:
-        return str(ipaddress.IPv4Address(text))
-    except ValueError:
-        return None
 
 
 def parse_rate(value):
@@ -146,7 +134,6 @@ def _number(value):
 
 
 def _raw_counter(row, raw_key, plain_key):
-    """Licznik: pola *-raw maja priorytet nad sformatowanymi."""
     row = row or {}
 
     def canonical(name):
@@ -173,22 +160,43 @@ def _raw_counter(row, raw_key, plain_key):
     return 0
 
 
-# ------------------------------------------------------------------ parser
+# ------------------------------------------------------------------ parser (v32)
+def _split_row(line):
+    """Dzieli wiersz tabeli accel zachowujac PUSTE komorki (kluczowe!).
+
+    ' ppp1 | user | mac | 10.0.0.1 |  |  | 512/512 | active |'
+        -> ['ppp1', 'user', 'mac', '10.0.0.1', '', '', '512/512', 'active']
+    Wczesniejsze filtrowanie pustych komorek przesuwalo kolumny i sesje
+    bez IPv6 trafialy do zlych pol albo wypadaly z importu.
+    """
+    parts = [cell.strip() for cell in str(line).split("|")]
+    if parts and parts[0] == "":
+        parts = parts[1:]
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    return parts
+
+
 def parse_sessions(text):
     rows, header = [], None
     for raw in (text or "").splitlines():
         line = raw.rstrip()
         if "|" not in line:
             continue
-        cells = [c.strip() for c in line.split("|") if c.strip() != ""]
+        cells = _split_row(line)
         if not cells:
             continue
-        lowered = [c.lower() for c in cells]
-        if "ifname" in lowered and "username" in lowered:
-            header = [FIELD_ALIASES.get(c, c) for c in lowered]
+        lowered = [cell.lower() for cell in cells]
+        if "ifname" in lowered and ("username" in lowered or "user" in lowered):
+            header = [FIELD_ALIASES.get(cell, cell) for cell in lowered]
             continue
-        if header and len(cells) == len(header):
-            rows.append(dict(zip(header, cells)))
+        if header:
+            if len(cells) == len(header):
+                rows.append(dict(zip(header, cells)))
+            else:
+                parsed = _parse_positional(cells)
+                if parsed:
+                    rows.append(parsed)
             continue
         parsed = _parse_positional(cells)
         if parsed:
@@ -197,11 +205,12 @@ def parse_sessions(text):
 
 
 def _parse_positional(cells):
-    count = len(cells)
+    """Fallback dla wydruku bez naglowka (stare accel-ppp)."""
     if not cells:
         return None
     if not cells[0].lower().startswith(("ppp", "ipoe", "if", "tun", "l2tp")):
         return None
+    count = len(cells)
     if count >= 14:
         keys = ["ifname", "inbound_if", "username", "mac", "ip", "ip6", "ip6_dp",
                 "band", "state", "rx_bytes_raw", "tx_bytes_raw", "rx_pkts",
@@ -401,9 +410,9 @@ class AccelRouter:
 
         host = self.cfg.get("host") or self.cfg.get("address")
         number = self.cfg.get("number")
+        shared = self.cfg.get("_shared") or {}
         template = (self.cfg.get("host_template")
-                    or (self.cfg.get("_shared") or {}).get("host_template")
-                    or "172.31.8.%s")
+                    or shared.get("host_template") or "172.31.8.%s")
         if not host and number is not None:
             host = template % number
         if not host:
@@ -417,19 +426,21 @@ class AccelRouter:
                 % name, name)
         self.host = str(host).split(":")[0] if host else ""
         self.number = number
-        self.template = template
+        self.host_template = template
 
-        ports = self.cfg.get("ports")
+        ports = self.cfg.get("ports") or shared.get("ports")
         self.ports = [int(p) for p in ports] if ports else list(DEFAULT_PORTS)
-        port = self.cfg.get("port")
+        port = self.cfg.get("port") or shared.get("port")
         if port:
             self.ports = [int(port)] + [p for p in self.ports if p != int(port)]
         self.port = self.ports[0]
 
-        self.username = self.cfg.get("username") or None
-        self.password = self.cfg.get("password") or None
-        self.timeout = float(self.cfg.get("timeout", 10))
-        self.command_timeout = float(self.cfg.get("command_timeout", 60))
+        self.username = self.cfg.get("username") or shared.get("username")
+        self.password = self.cfg.get("password") or shared.get("password")
+        self.timeout = float(self.cfg.get("timeout")
+                             or shared.get("timeout") or 10)
+        self.command_timeout = float(self.cfg.get("command_timeout")
+                                     or shared.get("command_timeout") or 60)
         self.group = str(self.cfg.get("group") or "default").lower()
         self.mode = str(self.cfg.get("mode") or "monitor").lower()
         self.terminate_prefer = str(self.cfg.get("terminate_prefer") or "ifname")
@@ -438,8 +449,6 @@ class AccelRouter:
         self.last_poll = 0.0
         self.last_ok = None
         self.last_error = None if self.host else "brak host"
-
-        # widoczne w statusie i w logu RouterPool (".../telnet -> telnet")
         self.fetch_mode = "telnet"
         self.fetch_source = "telnet"
 
@@ -458,8 +467,9 @@ class AccelRouter:
         return (now - (self.last_poll or 0.0)) >= self.poll_interval
 
     def __repr__(self):
-        return "<AccelRouter %s %s:%s %s/%s>" % (self.name, self.host, self.port,
-                                                 self.group, self.mode)
+        return "<AccelRouter %s %s:%s %s/%s>" % (self.name, self.host,
+                                                 self.port, self.group,
+                                                 self.mode)
 
     def client(self):
         if not self.host:
@@ -471,7 +481,7 @@ class AccelRouter:
     # ------------------------------------------------ odczyt
     def read_clients(self, client_cls=ClientPPPoE, ip6_network=None):
         if not self.host:
-            self.last_error = "brak host (sprawdz accel.host_template/overrides)"
+            self.last_error = "brak host (accel.host_template/overrides?)"
             raise AccelError(self.last_error)
 
         try:
@@ -487,21 +497,21 @@ class AccelRouter:
         rows = parse_sessions(raw)
         clients, skipped = {}, 0
         for row in rows:
-            state = str(row.get("state") or "").lower()
-            if state and state not in ("active", "established", "up"):
+            state = str(row.get("state") or "").strip().lower()
+            if state and state not in ("active", "established", "up", "used"):
                 continue
-            ip = norm4(row.get("ip"))
+            ip = normalize_ip4(row.get("ip"))
             if not ip:
                 skipped += 1
                 continue
 
             tmp = client_cls()
-            tmp.iface = str(row.get("ifname") or "").lower()
-            tmp.inbound_if = str(row.get("inbound_if") or "").lower() or None
-            tmp.username = str(row.get("username") or "").lower()
+            tmp.iface = str(row.get("ifname") or "").strip().lower()
+            tmp.inbound_if = str(row.get("inbound_if") or "").strip().lower() or None
+            tmp.username = str(row.get("username") or "").strip().lower()
             tmp.pppoe_ip = ip
-            tmp.mac = str(row.get("mac") or "").lower()
-            # brak IPv6 jest legalny (niektórzy klienci mają tylko v4)
+            tmp.mac = str(row.get("mac") or "").strip().lower()
+            # brak IPv6 jest legalny - sesja ma byc w imporcie
             tmp.pppoe_ip6 = normalize_ip6_prefix(row.get("ip6"))
             tmp.pppoe_ip6_dp = normalize_ip6_prefix(row.get("ip6_dp"))
             tmp.band = parse_rate(row.get("band"))
@@ -512,7 +522,7 @@ class AccelRouter:
             tmp.rx_pkts = _number(row.get("rx_pkts"))
             tmp.tx_pkts = _number(row.get("tx_pkts"))
             tmp.uptime = parse_uptime(row.get("uptime"))
-            tmp.session_id = (str(row.get("sid") or "").strip() or None)
+            tmp.session_id = str(row.get("sid") or "").strip() or None
             tmp.router = self.name
             tmp.router_kind = self.kind
             tmp.router_group = self.group
@@ -648,7 +658,7 @@ def probe(host, ports=None, username=None, password=None, timeout=10.0,
         print("   przyklad: ifname=%r inbound_if=%r user=%r ip=%r ip6=%r "
               "ip6_dp=%r band=%r"
               % (sample.get("ifname"), sample.get("inbound_if"),
-                 sample.get("username"), norm4(sample.get("ip")),
+                 sample.get("username"), normalize_ip4(sample.get("ip")),
                  normalize_ip6_prefix(sample.get("ip6")),
                  normalize_ip6_prefix(sample.get("ip6_dp")),
                  parse_rate(sample.get("band"))))
