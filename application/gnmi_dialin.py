@@ -450,52 +450,9 @@ def extract_from_gnmic(payload):
         _find_user_lists(payload, found)
     return found
 
-
-class TelemetryAccessUsers(dict):
-    def __init__(self, source="gnmi", router=None):
-        super().__init__()
-        self.duplicates = {}
-        self.source = source
-        self.router = router
-        self.updated_at = None
-        self.notifications = 0
-
-    def get_param(self, username, param, default=None):
-        return self.get(username, {}).get(param, default)
-
-    def column(self, param):
-        return {user: params.get(param) for user, params in self.items()}
-
-    def find(self, param, value):
-        return [user for user, params in self.items() if params.get(param) == value]
-
-    def parameters(self):
-        names = {}
-        for params in self.values():
-            names.update(dict.fromkeys(params))
-        return list(names)
-
-    @property
-    def age(self):
-        if not self.updated_at:
-            return None
-        return round(time.time() - self.updated_at, 1)
-
-    def param_list(self):
-        out = []
-        for params in self.values():
-            out.append(params)
-            out.extend(self.duplicates.get(params.get("User name"), []))
-        return out
-
-# ------------------------------------------------------------------ bezpieczne liczby
+# ------------------------------------------------------------------ liczby
 def _as_float(value, default=0.0):
-    """Cokolwiek dostaniemy (None, funkcja, '12.5', 12) -> float z defaultem.
-
-    Zabezpiecza arytmetyke czasu: jesli przez pomylke w atrybucie znajdzie sie
-    funkcja (np. 'started_at = time.time' bez nawiasow), nie wywalimy
-    'bad operand type for unary -: function'.
-    """
+    """None / funkcja / '12.5' / 12 -> float. Chroni arytmetyke czasu."""
     if callable(value):
         return float(default)
     try:
@@ -516,8 +473,8 @@ class TelemetryStore:
         self._interval = {}
         self._polling = {}
         self._duration = {}
-        self.started_at = time.time()      # liczba, nie funkcja
-        self.first_ingest = {}             # router -> ts pierwszego zapisu
+        self.started_at = time.time()
+        self.first_ingest = {}
 
     # ---------------------------------------------------------- konfiguracja
     def set_interval(self, router, seconds):
@@ -533,24 +490,20 @@ class TelemetryStore:
         return max(self.min_expire, self.interval(router) * self.expire_factor)
 
     def max_age(self, router, base=900.0):
-        """Adaptacyjny limit wieku telemetrii (age liczymy od ostatniego ingestu).
-
-        Bez tego duze routery (cykl 350-500 s) wypadaly na fallback SSH przy
-        kazdym obrocie, podwojnie obciazajac CPU routera.
-        """
+        """Limit wieku telemetrii: max(base, 2.5*interwal, 3*czas_cyklu, 600)."""
         interval = self.interval(router)
         duration = self.duration(router)
         return max(_as_float(base, 900.0), interval * 2.5,
                    _as_float(duration, 0.0) * 3.0, 600.0)
 
     def warmup_left(self, router, warmup_seconds=900.0):
-        """Ile sekund warmupu zostalo (0 = po warmupie albo juz jest ingest)."""
+        """Ile sekund warmupu zostalo (0 = po warmupie albo jest juz ingest)."""
         with self._lock:
             if router in self.first_ingest:
                 return 0.0
             start = _as_float(self.started_at, time.time())
-        elapsed = max(0.0, time.time() - start)
-        return max(0.0, _as_float(warmup_seconds, 900.0) - elapsed)
+        return max(0.0, _as_float(warmup_seconds, 900.0)
+                   - max(0.0, time.time() - start))
 
     # ---------------------------------------------------------- stan odczytu
     def begin_poll(self, router):
@@ -576,7 +529,7 @@ class TelemetryStore:
     def ingest_params(self, router, params_list, source="gnmi"):
         if not router:
             return 0
-        now = time.time()                       # PRZED uzyciem w first_ingest
+        now = time.time()
         added = 0
         with self._lock:
             bucket = self._routers.setdefault(router, {})
@@ -686,15 +639,12 @@ class TelemetryStore:
 
     def drop(self, router):
         with self._lock:
-            self._routers.pop(router, None)
-            self._meta.pop(router, None)
-            self._polling.pop(router, None)
-            self._duration.pop(router, None)
-            self.first_ingest.pop(router, None)
+            for mapping in (self._routers, self._meta, self._polling,
+                            self._duration, self.first_ingest):
+                mapping.pop(router, None)
 
 
 STORE = TelemetryStore()
-
 
 class GnmiRouter(threading.Thread):
     def __init__(self, name, address, cfg, logger=None, store=None):
@@ -766,7 +716,6 @@ class GnmiRouter(threading.Thread):
         wait = self._backoff
         self._backoff = min(self._backoff * 2, self.restart_delay_max)
         return wait
-
     def _run_columns(self):
         """Petla: kolumny access-table -> TelemetryStore (adaptacyjnie)."""
         import time as _time
@@ -832,6 +781,7 @@ class GnmiRouter(threading.Thread):
                          % (duration, wait))
 
             self._stop.wait(wait)
+
 
     def run(self):
         if self.mode == "columns":
