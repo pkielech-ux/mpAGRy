@@ -679,7 +679,7 @@ class AccessCollector:
     def collect_bulk(self):
         raw = self._send(self.bulk_cmd, self.bulk_timeout)
         sessions = parse_access_users(raw)
-        self.log("2v", "bulk: %d sesji, %.1f kB"
+        self.log("1v", "[SSH-bulk] %d sesji, %.1f kB"
                  % (len(sessions), len(raw or "") / 1024.0))
         if not sessions and self.dump:
             self.log("e1", "BULK RAW:\n%s" % _sample(raw, self.dump or 40))
@@ -689,7 +689,7 @@ class AccessCollector:
     def collect_cid(self):
         raw = self._send("display access-user", self.brief_timeout)
         ids = parse_cid_table(raw)
-        self.log("1v", "CID: %d aktywnych ID" % len(ids))
+        self.log("1v", "[SSH-cid] %d aktywnych ID" % len(ids))
         sessions, started = [], time.time()
         for index, cid in enumerate(ids, 1):
             try:
@@ -700,7 +700,7 @@ class AccessCollector:
             sessions.extend(parse_access_users(out))
             if index % 500 == 0:
                 rate = index / max(0.001, time.time() - started)
-                self.log("i", "CID: %d/%d (%.0f%%) | %.1f cmd/s"
+                self.log("i", "[SSH-cid] %d/%d (%.0f%%) | %.1f cmd/s"
                          % (index, len(ids), index * 100.0 / len(ids), rate))
         return build_clients(sessions, self.client_cls, self.ip6_network,
                              self.name, "huawei", self.raw_exclude)
@@ -709,15 +709,16 @@ class AccessCollector:
         raw = self._send(self.brief_cmd, self.brief_timeout)
         records = parse_brief_users(raw)
         ifaces = interfaces_from_brief(records, raw)
-        self.log("1v", "brief: %d rekordow, %d unikalnych interfejsow"
+        self.log("1v", "[SSH-brief] %d rekordow, %d unikalnych interfejsow"
                  % (len(records), len(ifaces)))
         if not ifaces:
-            self.log("e1", "brak interfejsow w brief (raw %d B):\n%s"
-                     % (len(raw or ""), _sample(raw, self.dump or 40)))
+            self.log("2v", "[SSH-iface] %d/%d %s: %d sesji"
+                     % (index, len(ifaces), iface, len(part)))
             return {}
         if self.max_ifaces:
             ifaces = ifaces[: self.max_ifaces]
-            self.log("i", "limit interfejsow: %d" % len(ifaces))
+            self.log("1v", "[SSH-iface] %d/%d | sesji=%d | %.1f iface/s"
+                     % (len(ifaces), len(ifaces), len(sessions), rate))
 
         sessions, started = [], time.time()
         for index, iface in enumerate(ifaces, 1):
@@ -747,10 +748,8 @@ class AccessCollector:
 # ------------------------------------------------------------------ fasada
 def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
                        ip6_network=None):
-    """gNMI (telemetria) -> SSH interface -> SSH bulk."""
     app_config = getattr(router, "app_config", None) or {}
     cfg = pppoe_cfg if pppoe_cfg is not None else (app_config.get("pppoe") or {})
-
     router_cfg = ((app_config.get("router") or {}).get(router.name) or {})
     source = str(router_cfg.get("access_source")
                  or cfg.get("access_source") or "ssh").lower()
@@ -766,6 +765,17 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
             from .gnmi_dialin import STORE
             store = getattr(router, "telemetry_store", None) or STORE
             params = store.param_list(router.name)
+
+            # warmup: nie ma jeszcze danych i gNMI wciaz sie rozkreca
+            if not params:
+                warmup = float(cfg.get("access_source_warmup_seconds") or 900)
+                left = store.warmup_left(router.name, warmup)
+                if left > 0:
+                    _log("i", "gNMI warmup (%.0fs left) - czekam, nie ide SSH"
+                         % left)
+                    router.last_source = "gNMI-warmup"
+                    return {}
+
             if params:
                 age = store.age(router.name)
                 limit = store.max_age(router.name, base_age)
@@ -776,30 +786,33 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
                         params, client_cls, ip6_network, router.name, "gnmi",
                         getattr(router, "raw_exclude", ()) or ())
                     if clients:
-                        _log("2v", "gNMI: %d sesji (wiek %ss, limit %.0fs%s)"
+                        _log("2v", "[gNMI] %d sesji (wiek %ss, limit %.0fs%s)"
                              % (len(clients),
                                 age if age is not None else "?", limit,
                                 ", poll trwa" if busy else ""))
+                        router.last_source = "gNMI"
                         return clients
-                    _log("e3", "gNMI: %d rekordow, 0 po normalizacji -> SSH"
+                    _log("e3", "[gNMI] %d rekordow, 0 po normalizacji -> SSH"
                          % len(params))
                 else:
-                    _log("e3", "gNMI: dane starsze niz %.0fs (age=%ss) -> SSH"
+                    _log("e3", "[gNMI] dane starsze niz %.0fs (age=%ss) -> SSH"
                          % (limit, age))
             else:
-                _log("2v", "gNMI: brak danych dla %s" % router.name)
+                _log("2v", "[gNMI] brak danych")
         except Exception as exc:
-            _log("e2", "gNMI: %s -> SSH" % exc)
+            _log("e2", "[gNMI] %s -> SSH" % exc)
         if source == "telemetry":
+            router.last_source = "gNMI-empty"
             return {}
 
     mode = str(cfg.get("access_mode") or "interface").lower()
+    router.last_source = "SSH-%s" % mode
     collector = AccessCollector(
         router, client_cls, ip6_network, mode=mode,
         logger=getattr(router, "logger", None),
         bulk_timeout=int(cfg.get("access_bulk_timeout") or 600),
-        iface_timeout=int(cfg.get("access_iface_timeout") or 180),
-        brief_timeout=int(cfg.get("access_brief_timeout") or 90),
+        iface_timeout=int(cfg.get("access_iface_timeout") or 240),
+        brief_timeout=int(cfg.get("access_brief_timeout") or 240),
         dump=int(cfg.get("access_dump") or 0),
         bulk_cmd=str(cfg.get("access_cmd_bulk") or DEFAULT_BULK_CMD),
         brief_cmd=str(cfg.get("access_cmd_brief") or DEFAULT_BRIEF_CMD),
@@ -807,8 +820,8 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
         cid_cmd=str(cfg.get("access_cmd_cid") or DEFAULT_CID_CMD),
         raw_exclude=getattr(router, "raw_exclude", ()) or (),
     )
-    return collector.collect()
-# ------------------------------------------------------------------ selftest
+    return (collector.collect()
+            ---------------------------------------------------------------- selftest)
 SELFTEST_IFACE = """
 [~AGR34-HUA]display access-user interface Virtual-Ethernet0/1/2.2925 verbose nop
 Basic:

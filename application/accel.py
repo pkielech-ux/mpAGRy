@@ -211,15 +211,25 @@ def _raw_counter(row, raw_key, plain_key):
     return 0
 # ------------------------------------------------------------------ parser
 def parse_sessions(text):
+    """Parsuje 'show sessions' — zachowuje PUSTE komorki (ip6/ip6-dp)."""
     rows = []
     header = None
+
     for raw in (text or "").splitlines():
         line = raw.rstrip()
         if "|" not in line:
             continue
-        cells = [c.strip() for c in line.split("|") if c.strip() != ""]
+
+        # WAZNE: nie usuwamy pustych komorek — inaczej wiersze bez IPv6
+        # przesuwaja kolumny (mac zamiast ip) i sesja jest gubiona.
+        cells = [c.strip() for c in line.split("|")]
+        while cells and cells[0] == "":
+            cells.pop(0)
+        while cells and cells[-1] == "":
+            cells.pop()
         if not cells:
             continue
+
         lowered = [c.lower() for c in cells]
         if "ifname" in lowered and "username" in lowered:
             header = [FIELD_ALIASES.get(c, c) for c in lowered]

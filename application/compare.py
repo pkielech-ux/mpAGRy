@@ -347,22 +347,25 @@ class Comparator:
             old_band = left.get("band")
             new_band = right.get("band")
 
-            # --- blokada: nie wysylamy CoA na profil blokady
-            blocked_desired = getattr(new, "started", None) is False
-            blocked_actual = (old_band in self.block_rates
-                              or getattr(old, "started", None) is False)
-            if blocked_desired or blocked_actual:
+            # ZABLOKOWANY klient (started=False): router trzyma profil blokady
+            # (32/32, 64/64). NIE wysylamy CoA — przywrocilibysmy pelna
+            # predkosc zablokowanemu klientowi.
+            if getattr(new, "started", None) is False:
                 diff.ignored.append({
                     **item,
-                    "reason": "klient zablokowany (profil %s -> %s) - bez CoA"
-                              % (old_band, new_band),
+                    "reason": "klient zablokowany (started=False) - bez CoA",
                 })
                 return
 
+            # UWAGA: profil blokady w routerze (old.band in block_rates) przy
+            # started=True to zdarzenie ODBLOKOWANIA — chcemy CoA, zeby
+            # przywrocic taryfe. Wczesniejszy warunek "blocked_actual"
+            # blokowal ten przypadek — usuniety.
             try:
                 down, up = (int(float(v)) for v in str(new_band).split("/", 1))
             except (TypeError, ValueError):
-                diff.ignored.append({**item, "reason": "brak poprawnych wartosci band"})
+                diff.ignored.append({**item,
+                                     "reason": "brak poprawnych wartosci band"})
                 return
 
             try:

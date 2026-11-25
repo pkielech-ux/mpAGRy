@@ -499,8 +499,10 @@ class TelemetryStore:
         self._interval = {}
         self._polling = {}
         self._duration = {}
+        self.started_at = time.time()
+        self.first_ingest = {}
 
-    # ---------------------------------------------------------- stan odczytu
+        # ---------------------------------------------------------- stan odczytu
     def begin_poll(self, router):
         with self._lock:
             self._polling[router] = time.time()
@@ -541,6 +543,10 @@ class TelemetryStore:
                    * self.expire_factor)
 
     def ingest_params(self, router, params_list, source="gnmi"):
+
+        if router not in self.first_ingest:
+            self.first_ingest[router] = now
+
         if not router:
             return 0
         now = time.time()
@@ -886,6 +892,13 @@ class GnmiRouter(threading.Thread):
                      % (self.notifications, nodes, total))
         elif nodes == 0:
             self.log("e3", "notyfikacja bez userow (payload %d B)" % len(text))
+
+    def warmup_left(self, router, warmup_seconds=900.0):
+        """Ile sekund zostalo warmupu — 0 gdy po warmupie albo jest juz ingest."""
+        if router in self.first_ingest:
+            return 0.0
+        elapsed = time.time() - float(getattr(self, "started_at", 0) or 0)
+        return max(0.0, float(warmup_seconds) - elapsed)
 
     def stop(self):
         self._stop.set()

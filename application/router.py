@@ -755,6 +755,7 @@ class Router:
         clients = collect_for_router(self, None, client_cls, ip6_network)
         self.last_ok = time.time()
         self.last_error = None
+        self.last_source = None
         return clients
 
     TERMINATE_DEFAULT = {
@@ -975,10 +976,12 @@ class RouterPool:
                     client.src = getattr(router, "kind", "huawei")
                 self._last[router.name] = part
                 clients.update(part)
-                self.logger.display("2v", "%s sesji PPPoE [%s/%s/%s]"
+                src = getattr(router, "last_source", None) or "-"
+                self.logger.display("2v", "%s sesji PPPoE [%s/%s/%s -> %s]"
                                     % (len(part), getattr(router, "group", "-"),
                                        getattr(router, "mode", "-"),
-                                       getattr(router, "fetch_mode", "-")), router.name)
+                                       getattr(router, "fetch_mode", "-"), src),
+                                    router.name)
             except Exception as exc:
                 failed.append(router.name)
                 router.last_error = str(exc)
