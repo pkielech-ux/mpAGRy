@@ -1,11 +1,23 @@
-"""Soft-routery accel-ppp: klient telnet, parser, router w modelu MPAGR.
+"""Soft-routery accel-ppp: klient telnet + router w modelu MPAGR.
 
-Zmiany:
-  * jawnie wysyłamy liste pol: ifname,inbound-if,username,... -> mamy VLAN zbiorczy
-  * inbound-if  -> uplink_iface (+ vlan),  ifname -> iface (interfejs klienta)
-  * sesje BEZ IPv6 są normalnie zwracane (ipv6 = None) - nie gubimy IPv4-only
-  * liczniki czytamy z *-raw; fallback rx-bytes/tx-bytes (także "8.5 GiB")
-  * uptime "58.12:41:32" -> sekundy
+Poprawki v2:
+  * parse_sessions NIE wyrzuca pustych komorek - sesje bez IPv6 / bez PD
+    (puste 'ip6' i 'ip6-dp') maja teraz wlasciwe kolumny; wczesniej wiersz
+    mial 12 zamiast 14 komorek i wszystko przesuwalo sie o 1-2 pola,
+  * norm6 przyjmuje wylacznie wartosci z ':' (IPv4 nigdy nie trafi do ip6),
+  * norm4 odrzuca MAC-i ('aa:bb:..') i adresy nieuzywalne (0.0.0.0,
+    255.255.255.255),
+  * 'inbound-if' (vlanXXX) -> client.parent_iface (statystyki per VLAN),
+    'ifname' (pppXXX) -> client.iface,
+  * ND i PD czytane NIEZALEZNIE (klient moze miec tylko PD bez ND),
+  * zabezpieczenia: wiersz krotszy od naglowka jest dopelniany pustymi,
+    wiersz dluzszy (wartosc z '|') sklejany w ostatniej komorce,
+  * \x00 i \r usuwane z telnetu, 'sid' -> session_id.
+
+CLI:
+  python3 -m application.accel --selftest
+  python3 -m application.accel --probe 172.31.8.31 --limit 55
+  python3 -m application.accel --probe 172.31.8.31 --dump
 """
 from __future__ import annotations
 
@@ -16,25 +28,22 @@ import socket
 import sys
 import time
 
-from .client import (ClientPPPoE, iface_vlan, parse_bytes_value, norm_prefix,
-                     clean_ip4)
+from .client import ClientPPPoE
 from .logger import Logger
 
 IAC = 0xFF
 DEFAULT_PORTS = (55200, 2001)
+
 PROMPT_RE = re.compile(r"(?m)^[^\s>#]*[>#]\s*$")
 LOGIN_RE = re.compile(r"(?i)(username|login)\s*:\s*$")
 PASSWORD_RE = re.compile(r"(?i)password\s*:\s*$")
 CONFIRM_RE = re.compile(r"(?i)\[y/n\]|\(y/n\)|\(yes/no\)|are you sure|continue\?|"
                         r"proceed\?|confirm")
-
-SESSION_FIELDS = ("ifname,inbound-if,username,calling-sid,ip,ip6,ip6-dp,"
-                  "rate-limit,state,rx-bytes-raw,tx-bytes-raw,rx-pkts,tx-pkts,uptime")
+SEPARATOR_RE = re.compile(r"^\s*[-+]+\s*(\+\s*[-+]*\s*)*$")
 
 FIELD_ALIASES = {
     "ifname": "ifname", "interface": "ifname", "if": "ifname", "intf": "ifname",
-    "inbound-if": "uplink_iface", "inbound_if": "uplink_iface",
-    "inboundif": "uplink_iface", "inboundinterface": "uplink_iface",
+    "inbound-if": "inbound_if", "inbound_if": "inbound_if", "inboundif": "inbound_if",
     "username": "username", "user": "username", "login": "username", "name": "username",
     "calling-sid": "mac", "calling_sid": "mac", "callingstationid": "mac",
     "calling-station-id": "mac", "calling_id": "mac", "cid": "mac",
@@ -45,7 +54,8 @@ FIELD_ALIASES = {
     "ip6-dp": "ip6_dp", "ip6_dp": "ip6_dp", "ipv6-dp": "ip6_dp", "ip6dp": "ip6_dp",
     "delegated-ipv6-prefix": "ip6_dp", "delegatedipv6prefix": "ip6_dp",
     "rate-limit": "band", "rate_limit": "band", "rate": "band",
-    "state": "state", "uptime": "uptime", "type": "type", "sid": "sid",
+    "state": "state", "uptime": "uptime", "type": "type",
+    "sid": "session_id", "session-id": "session_id",
     "rx-bytes-raw": "rx_bytes_raw", "tx-bytes-raw": "tx_bytes_raw",
     "rx_bytes_raw": "rx_bytes_raw", "tx_bytes_raw": "tx_bytes_raw",
     "rx-octets-raw": "rx_bytes_raw", "tx-octets-raw": "tx_bytes_raw",
@@ -55,12 +65,22 @@ FIELD_ALIASES = {
     "tx_packets": "tx_pkts", "comp": "comp",
 }
 
+# najpierw liczniki raw + inbound-if; potem wersja bez raw; na koncu plain
+SESSION_COLUMNS_RAW = ("ifname,inbound-if,username,calling-sid,ip,ip6,ip6-dp,"
+                       "rate-limit,state,rx-bytes-raw,tx-bytes-raw,rx-pkts,tx-pkts,uptime")
+SESSION_COLUMNS = ("ifname,inbound-if,username,calling-sid,ip,ip6,ip6-dp,"
+                   "rate-limit,state,rx-bytes,tx-bytes,rx-pkts,tx-pkts,uptime")
+
+_MAC_RE = re.compile(r"^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$", re.I)
+
 
 class AccelError(Exception):
     pass
 
 
+# ------------------------------------------------------------------ telnet
 def strip_telnet(data: bytes) -> bytes:
+    """Usuwa negocjacje TELNET, \x00 (banner) i \r."""
     out = bytearray()
     index, size = 0, len(data)
     while index < size:
@@ -75,17 +95,49 @@ def strip_telnet(data: bytes) -> bytes:
             else:
                 index += 2
             continue
+        if byte == 0x00:
+            index += 1
+            continue
         out.append(byte)
         index += 1
     return bytes(out)
 
 
+# ------------------------------------------------------------------ normalizacja
 def norm6(value):
-    return norm_prefix(value)
+    """'2001:db8::1/64' -> '2001:db8::/64'. Tylko IPv6 - IPv4 daje None."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in ("", "-", "::", "none", "0", "n/a"):
+        return None
+    if ":" not in text:                    # '178.219.142.203' to NIE jest IPv6
+        return None
+    try:
+        network = ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        try:
+            network = ipaddress.ip_network(text + "/128", strict=False)
+        except ValueError:
+            return None
+    if network.prefixlen == 0:             # gNMI dla leasingu 'Released' daje /0
+        return None
+    return str(network)
 
 
 def norm4(value):
-    return clean_ip4(value)
+    """Poprawny IPv4 albo None (MAC, 0.0.0.0, 255.255.255.255 sa odrzucane)."""
+    if value is None:
+        return None
+    text = str(value).strip().split("/")[0]
+    if text in ("", "-", "0.0.0.0", "255.255.255.255", "n/a"):
+        return None
+    if ":" in text or _MAC_RE.match(text):
+        return None
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
 
 
 def parse_rate(value):
@@ -98,6 +150,7 @@ def parse_rate(value):
 
 
 def parse_uptime(value):
+    """accel: '85.06:13:44' = 85 dni 06:13:44 -> sekundy."""
     text = str(value or "").strip()
     if not text or text in ("-", "n/a", "unknown"):
         return None
@@ -122,7 +175,13 @@ def parse_uptime(value):
     return int(match.group(1)) if match else None
 
 
-def _counter(row, raw_key, plain_key):
+def _number(value):
+    text = str(value or "").replace(" ", "")
+    match = re.search(r"\d+", text)
+    return int(match.group()) if match else 0
+
+
+def _raw_counter(row, raw_key, plain_key):
     row = row or {}
 
     def canonical(name):
@@ -137,30 +196,66 @@ def _counter(row, raw_key, plain_key):
         text = str(value).strip().replace(" ", "")
         if text.lower() in ("", "-", "none", "n/a", "null"):
             continue
-        number = parse_bytes_value(text)
-        if number:
-            return number
+        try:
+            return int(text, 0)
+        except ValueError:
+            pass
+        match = re.search(r"\d+", text)
+        if match:
+            return int(match.group())
     return 0
 
 
 # ------------------------------------------------------------------ parser
+def _split_row(line):
+    """Dzieli wiersz tabeli po '|' ZACHOWUJAC puste komorki."""
+    cells = [c.strip() for c in line.split("|")]
+    while cells and cells[0] == "" and line.lstrip().startswith("|"):
+        cells.pop(0)
+    while cells and cells[-1] == "":
+        cells.pop()
+    return cells
+
+
+def _is_header(cells):
+    lowered = [c.lower() for c in cells]
+    return "ifname" in lowered and "username" in lowered
+
+
 def parse_sessions(text):
-    rows = []
-    header = None
+    """Tabela 'show sessions ...' -> lista dictow (puste komorki zachowane)."""
+    rows, header = [], None
     for raw in (text or "").splitlines():
         line = raw.rstrip()
+        if not line.strip() or SEPARATOR_RE.match(line):
+            continue
+        if PROMPT_RE.match(line.strip() + "\n") and "|" not in line:
+            continue
         if "|" not in line:
             continue
-        cells = [c.strip() for c in line.split("|") if c.strip() != ""]
+
+        cells = _split_row(line)
         if not cells:
             continue
-        lowered = [c.lower() for c in cells]
-        if "ifname" in lowered and "username" in lowered:
-            header = [FIELD_ALIASES.get(c, c) for c in lowered]
+
+        if _is_header(cells):
+            header = [FIELD_ALIASES.get(c.lower(), c.lower()) for c in cells]
             continue
-        if header and len(cells) == len(header):
-            rows.append(dict(zip(header, cells)))
+
+        if header:
+            if len(cells) == len(header):
+                rows.append(dict(zip(header, cells)))
+                continue
+            if len(cells) < len(header):
+                # uciety ogon (dlugi uptime / waski terminal): dopelnij pustymi
+                rows.append(dict(zip(header, cells + [""] * (len(header) - len(cells)))))
+                continue
+            # za duzo komorek: wartosc zawierala '|' - sklej ogon w ostatniej
+            head = cells[:len(header) - 1]
+            tail = "|".join(cells[len(header) - 1:])
+            rows.append(dict(zip(header, head + [tail])))
             continue
+
         parsed = _parse_positional(cells)
         if parsed:
             rows.append(parsed)
@@ -168,13 +263,14 @@ def parse_sessions(text):
 
 
 def _parse_positional(cells):
+    """Awaryjnie: brak naglowka (np. plain 'show sessions')."""
     count = len(cells)
     if not cells:
         return None
     if not cells[0].lower().startswith(("ppp", "ipoe", "if", "tun", "l2tp")):
         return None
     if count >= 14:
-        keys = ["ifname", "uplink_iface", "username", "mac", "ip", "ip6", "ip6_dp",
+        keys = ["ifname", "inbound_if", "username", "mac", "ip", "ip6", "ip6_dp",
                 "band", "state", "rx_bytes_raw", "tx_bytes_raw", "rx_pkts",
                 "tx_pkts", "uptime"]
     elif count == 13:
@@ -224,10 +320,6 @@ class AccelClient:
         self.commands = 0
         self.banner = ""
         self.prompt = ""
-
-    def _log(self, level, text):
-        if self.logger:
-            self.logger.display(level, "%s %s" % (self.name, text), "ACCEL")
 
     def connect(self):
         errors = []
@@ -289,8 +381,7 @@ class AccelClient:
 
     def _read(self, timeout, idle=0.30):
         deadline = time.time() + float(timeout)
-        buffer = b""
-        last = time.time()
+        buffer, last = b"", time.time()
         try:
             self._sock.settimeout(0.2)
         except OSError:
@@ -305,9 +396,8 @@ class AccelClient:
             if chunk:
                 buffer += strip_telnet(chunk)
                 last = time.time()
-                text = buffer.decode("utf-8", "replace")
-                if PROMPT_RE.search(text.rstrip() + "\n"):
-                    return text
+                if PROMPT_RE.search(buffer.decode("utf-8", "replace").rstrip() + "\n"):
+                    return buffer.decode("utf-8", "replace")
             elif buffer and (time.time() - last) >= idle:
                 return buffer.decode("utf-8", "replace")
         if buffer:
@@ -336,10 +426,17 @@ class AccelClient:
             raw += self._read(timeout or self.command_timeout)
         return self._strip_echo(raw, line)
 
-    def show_sessions(self, verbose=False):
-        if verbose:
-            return self.command("show sessions -v")
-        return self.command("show sessions " + SESSION_FIELDS)
+    def show_sessions(self):
+        """Najpierw liczniki raw + inbound-if, potem bez raw, na koncu plain."""
+        for columns in (SESSION_COLUMNS_RAW, SESSION_COLUMNS):
+            try:
+                output = self.command("show sessions " + columns)
+            except AccelError:
+                continue
+            rows = parse_sessions(output)
+            if rows:
+                return output
+        return self.command("show sessions")
 
     def show_stat(self):
         return self.command("show stat")
@@ -353,15 +450,11 @@ class AccelClient:
                or "no such" in lowered)
         return (not bad), output
 
-    def shutdown_soft(self, delay=None):
-        return self.command("shutdown soft" + (" %s" % delay if delay else ""))
-
-    def shutdown_cancel(self):
-        return self.command("shutdown cancel")
-
 
 # ------------------------------------------------------------------ router
 class AccelRouter:
+    """Soft-router accel-ppp w modelu MPAGR (interfejs jak Router huawei)."""
+
     kind = "accel"
 
     def __init__(self, name, cfg, logger=None):
@@ -371,8 +464,7 @@ class AccelRouter:
         number = self.cfg.get("number")
         host = self.cfg.get("host")
         if not host and number is not None:
-            template = self.cfg.get("host_template") or "172.31.8.%s"
-            host = template % number
+            host = (self.cfg.get("host_template") or "172.31.8.%s") % number
         self.host = host or name
         ports = self.cfg.get("ports")
         self.ports = [int(p) for p in ports] if ports else list(DEFAULT_PORTS)
@@ -394,7 +486,6 @@ class AccelRouter:
         self.last_poll = 0.0
         self.last_ok = None
         self.last_error = None
-        self.fetch_mode = "telnet"
 
     @property
     def enforce(self):
@@ -416,6 +507,7 @@ class AccelRouter:
 
     # ------------------------------------------------ odczyt
     def read_clients(self, client_cls=ClientPPPoE, ip6_network=None):
+        ip6_network = ip6_network or norm6
         try:
             with self.client() as accel:
                 if accel.port not in (None, self.port):
@@ -426,8 +518,7 @@ class AccelRouter:
             self.logger.display("err", "%s" % exc, self.name)
             raise
 
-        clients = {}
-        skipped = 0
+        clients, skipped, no_v6 = {}, 0, 0
         for row in rows:
             state = str(row.get("state") or "").lower()
             if state and state not in ("active", "established", "up"):
@@ -438,38 +529,47 @@ class AccelRouter:
                 continue
 
             tmp = client_cls()
-            tmp.iface = str(row.get("ifname") or "").lower()
-            tmp.uplink_iface = str(row.get("uplink_iface") or "").lower() or tmp.iface
-            tmp.vlan = iface_vlan(tmp.uplink_iface)
-            tmp.username = str(row.get("username") or "").lower()
+            tmp.iface = str(row.get("ifname") or "").strip().lower()
+            tmp.parent_iface = (str(row.get("inbound_if") or "").strip().lower()
+                                or None)
+            tmp.username = str(row.get("username") or "").strip().lower()
             tmp.pppoe_ip = ip
-            tmp.mac = str(row.get("mac") or "").lower()
+            tmp.mac = str(row.get("mac") or "").strip().lower()
+            tmp.session_id = str(row.get("session_id") or "").strip() or None
+
+            # ND i PD niezaleznie - klient moze miec tylko PD albo tylko ND
             tmp.pppoe_ip6 = ip6_network(row.get("ip6"))
             tmp.pppoe_ip6_dp = ip6_network(row.get("ip6_dp"))
+            if not tmp.pppoe_ip6 and not tmp.pppoe_ip6_dp:
+                no_v6 += 1
+
             tmp.band = parse_rate(row.get("band"))
             tmp.state = state or "active"
             tmp.started = tmp.band != "64/64"
-            tmp.rx_bytes = _counter(row, "rx_bytes_raw", "rx_bytes")
-            tmp.tx_bytes = _counter(row, "tx_bytes_raw", "tx_bytes")
-            tmp.rx_pkts = parse_bytes_value(row.get("rx_pkts"))
-            tmp.tx_pkts = parse_bytes_value(row.get("tx_pkts"))
+            tmp.rx_bytes = _raw_counter(row, "rx_bytes_raw", "rx_bytes")
+            tmp.tx_bytes = _raw_counter(row, "tx_bytes_raw", "tx_bytes")
+            tmp.rx_pkts = _number(row.get("rx_pkts"))
+            tmp.tx_pkts = _number(row.get("tx_pkts"))
             tmp.uptime = parse_uptime(row.get("uptime"))
             tmp.router = self.name
             tmp.router_kind = self.kind
             tmp.router_group = self.group
             tmp.router_mode = self.mode
-            tmp.src = self.kind
+            tmp.src = self.name
+
             raw = dict(row)
             raw["_router"] = self.name
             raw["_port"] = self.port
+            raw["_inbound_if"] = tmp.parent_iface
             raw["_uptime_seconds"] = tmp.uptime
             raw["_collected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             tmp.raw = {k: v for k, v in raw.items() if k not in self.raw_exclude}
             tmp.collected_at = time.time()
-            clients[tmp.pppoe_ip] = tmp.normalize()
+            clients[tmp.pppoe_ip] = tmp
 
-        self.logger.display("2v", "telnet: %d sesji, %d pominietych (bez IPv4)"
-                            % (len(clients), skipped), self.name)
+        self.logger.display("2v", "telnet: %d sesji (bez IPv6: %d, pominieto "
+                                  "bez IPv4: %d)"
+                            % (len(clients), no_v6, skipped), self.name)
         self.last_ok = time.time()
         self.last_poll = time.time()
         self.last_error = None
@@ -483,13 +583,13 @@ class AccelRouter:
             for session in sessions:
                 results.append(self._result(session, "reported", method="telnet",
                                             reason="monitor: nie wyslano terminate"))
-            self.logger.display("e3", "tryb monitor - pomijam terminate (%d)" % len(sessions),
-                                self.name)
+            self.logger.display("e3", "tryb monitor - pomijam terminate (%d sesji)"
+                                % len(sessions), self.name)
             return results
         try:
             with self.client() as accel:
                 for session in sessions:
-                    iface = str(session.get("iface") or "")
+                    iface = str(session.get("iface") or session.get("ifname") or "")
                     username = str(session.get("username") or "")
                     if self.terminate_prefer == "username" or not iface:
                         if not username:
@@ -521,8 +621,7 @@ class AccelRouter:
         return {"login": session.get("username") or "",
                 "username": session.get("username") or "",
                 "ip": session.get("pppoe_ip") or "",
-                "iface": session.get("iface") or "",
-                "uplink_iface": session.get("uplink_iface") or "",
+                "iface": session.get("iface") or session.get("ifname") or "",
                 "router": self.name, "router_kind": self.kind,
                 "router_group": self.group, "method": method or "telnet",
                 "status": status, "output": output, "error": error,
@@ -535,13 +634,79 @@ class AccelRouter:
     def status(self):
         return {"name": self.name, "host": self.host, "port": self.port,
                 "kind": self.kind, "group": self.group, "mode": self.mode,
-                "enforce": self.enforce, "fetch_mode": self.fetch_mode,
+                "enforce": self.enforce,
                 "alive": self.last_error is None and self.last_ok is not None,
                 "last_ok": self.last_ok, "last_error": self.last_error,
                 "poll_interval": self.poll_interval, "last_poll": self.last_poll}
 
     def close(self):
         return None
+
+
+# ------------------------------------------------------------------ selftest
+SELFTEST = """
+ accel-ppp-AGR31#show sessions ifname,inbound-if,username,calling-sid,ip,ip6,ip6-dp,rate-limit,state,rx-bytes-raw,tx-bytes-raw,rx-pkts,tx-pkts,uptime
+ ifname  | inbound-if |             username             |    calling-sid    |       ip        |                     ip6                    |          ip6-dp          |   rate-limit   | state  | rx-bytes  | tx-bytes  |  rx-pkts  |  tx-pkts  |   uptime
+---------+------------+----------------------------------+-------------------+-----------------+--------------------------------------------+--------------------------+----------------+--------+-----------+-----------+-----------+-----------+-------------
+ ppp240  | vlan171    | 300005567930_chXGa8@multiplay.pl | cc:29:bd:dd:06:dd | 10.16.72.32     | 2a00:c020:80fe:312c:ce29:bdff:fedd:6dd/64 | 2a00:c020:80fe:312d::/64 | 358400/35840   | active | 69347895343  | 1610762433413 | 249808141 | 1341653100 | 85.06:13:44
+ ppp500  | vlan174    | 103000007722_x672bH@multiplay.pl | f4:92:bf:ab:35:b8 | 178.219.142.203 |                                            |                          | 51200/6144     | active | 1234       | 5678      | 12        | 34        | 01:02:03
+ ppp411  | vlan175    | 300007217055_qVRLpZ@multiplay.pl | 78:45:58:df:62:1c | 178.219.142.149 |                                            | 2a00:c020:80fe:11e7::/64 | 1024000/1024000 | active | 230359625325 | 462236530153 | 392396856 | 519317908 | 23.00:15:45
+ ppp846  | vlan160    | 200000000001_onlyv4@multiplay.pl | 00:27:22:ac:06:69 | 10.16.66.8      |                                            |                          | 6144/1024      | active | 1          | 2         | 3         | 4         | 00:10:00
+"""
+
+
+def selftest():
+    ok = True
+
+    def check(name, condition, detail=""):
+        nonlocal ok
+        if condition:
+            print("[OK  ] %-40s %s" % (name, detail))
+        else:
+            ok = False
+            print("[FAIL] %-40s %s" % (name, detail))
+
+    rows = parse_sessions(SELFTEST)
+    check("liczba wierszy", len(rows) == 4, str(len(rows)))
+
+    by_if = {row.get("ifname"): row for row in rows}
+    row = by_if.get("ppp500", {})
+    check("ppp500/inbound_if", row.get("inbound_if") == "vlan174",
+          str(row.get("inbound_if")))
+    check("ppp500/username",
+          row.get("username") == "103000007722_x672bH@multiplay.pl",
+          str(row.get("username")))
+    check("ppp500/mac", row.get("mac") == "f4:92:bf:ab:35:b8", str(row.get("mac")))
+    check("ppp500/ip", row.get("ip") == "178.219.142.203", str(row.get("ip")))
+    check("ppp500/ip6 puste", row.get("ip6") == "", repr(row.get("ip6")))
+    check("ppp500/band", row.get("band") == "51200/6144", str(row.get("band")))
+    check("ppp500/uptime", row.get("uptime") == "01:02:03", str(row.get("uptime")))
+    check("ppp500/norm4", norm4(row.get("ip")) == "178.219.142.203")
+    check("ppp500/norm6 None", norm6(row.get("ip6")) is None)
+
+    row = by_if.get("ppp411", {})
+    check("ppp411/ip6 puste", row.get("ip6") == "", repr(row.get("ip6")))
+    check("ppp411/pd jest", row.get("ip6_dp") == "2a00:c020:80fe:11e7::/64",
+          str(row.get("ip6_dp")))
+    check("ppp411/norm6 PD", norm6(row.get("ip6_dp")) == "2a00:c020:80fe:11e7::/64")
+
+    row = by_if.get("ppp846", {})
+    check("ppp846/ipv4 only", norm4(row.get("ip")) == "10.16.66.8")
+    check("ppp846/brak v6", norm6(row.get("ip6")) is None
+          and norm6(row.get("ip6_dp")) is None)
+
+    row = by_if.get("ppp240", {})
+    check("ppp240/pelne", norm6(row.get("ip6")) == "2a00:c020:80fe:312c::/64"
+          and norm6(row.get("ip6_dp")) == "2a00:c020:80fe:312d::/64")
+    check("ppp240/uptime dni", parse_uptime(row.get("uptime")) ==
+          85 * 86400 + 6 * 3600 + 13 * 60 + 44, str(parse_uptime(row.get("uptime"))))
+
+    check("norm6 odrzuca IPv4", norm6("178.219.142.203") is None)
+    check("norm4 odrzuca MAC", norm4("f4:92:bf:ab:35:b8") is None)
+    check("norm4 odrzuca broadcast", norm4("255.255.255.255") is None)
+
+    print("\n%s" % ("SELFTEST OK" if ok else "SELFTEST FAILED"))
+    return 0 if ok else 1
 
 
 # ------------------------------------------------------------------ CLI
@@ -562,30 +727,35 @@ def probe(host, ports=None, username=None, password=None, timeout=10.0,
         print("<= BLAD show sessions: %s" % exc)
         client.close()
         return 3
+
     rows = parse_sessions(raw)
     print("   show sessions: %d wierszy" % len(rows))
-    if rows:
-        sample = rows[0]
-        print("   przyklad: iface=%r uplink=%r user=%r ip=%r ip6=%r band=%r"
-              % (sample.get("ifname"), sample.get("uplink_iface"),
-                 sample.get("username"), sample.get("ip"),
-                 norm6(sample.get("ip6")), parse_rate(sample.get("band"))))
-        print("   uptime=%r -> %rs  rx=%s tx=%s"
-              % (sample.get("uptime"), parse_uptime(sample.get("uptime")),
-                 _counter(sample, "rx_bytes_raw", "rx_bytes"),
-                 _counter(sample, "tx_bytes_raw", "tx_bytes")))
+    print("   %-8s %-10s %-34s %-16s %-26s %s"
+          % ("ifname", "parent", "username", "ip", "ip6", "ip6_dp"))
+    bad_ip = 0
+    for row in rows[:limit]:
+        ip = norm4(row.get("ip"))
+        if not ip:
+            bad_ip += 1
+        print("   %-8s %-10s %-34s %-16s %-26s %s"
+              % (row.get("ifname") or "-", row.get("inbound_if") or "-",
+                 (row.get("username") or "-")[:34], ip or "BRAK",
+                 norm6(row.get("ip6")) or "-", norm6(row.get("ip6_dp")) or "-"))
+    if bad_ip:
+        print("\n   !! %d wierszy bez poprawnego IPv4 - sprawdz --dump" % bad_ip)
     if not rows or dump:
         lines = (raw or "(pusto)").splitlines()
-        print("\n--- surowe show sessions (pierwsze %d / %d) ---"
+        print("\n--- surowe show sessions (%d / %d linii) ---"
               % (min(limit, len(lines)), len(lines)))
         for line in lines[:limit]:
             print("   " + line)
     client.close()
-    return 0 if rows else 1
+    return 0 if rows and not bad_ip else 1
 
 
 def _main(argv):
-    parser = argparse.ArgumentParser(description="accel-ppp: probe / dump")
+    parser = argparse.ArgumentParser(description="accel-ppp: probe / dump / selftest")
+    parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--probe", metavar="HOST")
     parser.add_argument("--port", action="append", default=None)
     parser.add_argument("--user", default=None)
@@ -594,6 +764,9 @@ def _main(argv):
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--limit", type=int, default=25)
     args = parser.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
     if not args.probe:
         parser.print_help()
         return 2

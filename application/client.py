@@ -1,37 +1,40 @@
-"""Model sesji PPPoE: dane z routera + bazy + NAT + realtime (dla NE i accela).
+"""Model sesji PPPoE: dane z routera (raw) + bazy (db) + NAT + realtime.
 
 Konwencje:
-  band        - kanonicznie "down/up" w kbps (z routera)
-  uptime      - ZAWSZE sekundy
-  rates       - {'ipv4_inbound': kbps, ...}
-                inbound  = upload (od klienta),  outbound = download (do klienta)
-  rx_bytes    - od klienta (upload),   tx_bytes - do klienta (download)
-  iface       - interfejs klienta (NE: ve0/1/2.2938, accel: ppp240)
-  uplink_iface- interfejs zbiorczy (accel: vlan1408, NE: to samo co iface)
-  vlan        - numer VLAN (accel: z vlanXXXX, NE: pevlan)
+  band         - kanonicznie "down/up" [kbps]
+  uptime       - ZAWSZE sekundy
+  rates        - {'ipv4_inbound': kbps, ...}
+                 inbound  = upload  (ruch OD klienta)
+                 outbound = download (ruch DO klienta)
+  iface        - interfejs klienta (accel: pppXXX, NE: Virtual-Ethernet0/2/2.2912)
+  parent_iface - interfejs globalny do statystyk per VLAN
+                 (accel: 'inbound-if' np. vlan1426, NE: ten sam co iface)
 """
 from __future__ import annotations
 
-import ipaddress
 import os
 import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 
 KILOBYTE_BYTES = int(os.environ.get("MPAGR_KILOBYTE_BYTES", "1024") or 1024)
-
 REALTIME_RE = re.compile(r"^(ipv4|ipv6)\s+realtime\s+speed\s+(inbound|outbound)$", re.I)
 FIRST_INT_RE = re.compile(r"^\s*(\d+)")
 SUFFIX_RE = re.compile(r"\(.*?\)\s*$")
-VLAN_RE = re.compile(r"^(?:vlan|ve|virtual-ethernet)[^\d]*(\d+)", re.I)
-SUBIF_RE = re.compile(r"\.(\d{1,4})$")
+COUNTER_RE = re.compile(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 
 PARAM_ALIASES = {
-    "user_group": ("User-Group", "User Group", "User-group", "UserGroup", "User group"),
-    "time_limit": ("Session time limit", "Session-time-limit", "Session Time Limit"),
-    "time_remain": ("Time remained(s)", "Time remained", "Time remain(s)"),
-    "session_id": ("Accounting session ID", "acct-session-id", "session_id",
-                   "acct_session_id", "acctsessionid"),
+    "user_group": ("User-Group", "User Group", "User-group", "UserGroup", "User group",
+                   "usr-grp-name"),
+    "time_limit": ("Session time limit", "Session-time-limit", "Session Time Limit",
+                   "Session-time limit", "tim-limt"),
+    "time_remain": ("Time remained(s)", "Time remained", "Time remain(s)",
+                    "Time Remained(s)", "Time remained (s)", "tim-remain"),
+    "session_id": ("Accounting session ID", "Acct-Session-Id", "acct-session-id",
+                   "session_id", "acct_session_id", "acctsessionid", "acct-session-id",
+                   "acct-session"),
+    "uptime": ("Online time (h:min:sec)", "acc-onlinetime", "online-time", "onlinetime"),
+    "iface": ("User access interface", "access-interface", "ifname"),
 }
 
 _TIME_UNITS = (("day", 86400), ("hour", 3600), ("hr", 3600), ("min", 60), ("sec", 1))
@@ -132,110 +135,96 @@ def parse_time_limit(value):
     return number, source
 
 
-# ------------------------------------------------------------------ IPv4 / IPv6 / VLAN
-def clean_ip4(value):
-    """'10.0.0.1(Radius)' / '10.0.0.1/32' -> '10.0.0.1'."""
-    if value is None:
+def _pick(params, names):
+    if not params:
         return None
-    text = clean_value(value)
-    if not text:
-        return None
-    text = str(text).split("/")[0].strip()
-    try:
-        return str(ipaddress.IPv4Address(text))
-    except ValueError:
-        return None
-
-
-def norm_prefix(value, default_prefix=64):
-    """Prefiks IPv6 zawsze w postaci sieci; /0 (leasing 'Released' w gNMI) -> /64."""
-    if value is None:
-        return None
-    text = clean_value(value)
-    if not text:
-        return None
-    text = str(text).strip().lower()
-    try:
-        net = ipaddress.ip_network(text, strict=False)
-    except ValueError:
-        try:
-            net = ipaddress.ip_network(text + "/128", strict=False)
-        except ValueError:
-            return None
-    if net.prefixlen == 0:
-        net = ipaddress.ip_network("%s/%d" % (net.network_address, default_prefix),
-                                   strict=False)
-    return str(net)
-
-
-def iface_vlan(name):
-    """'vlan1408' -> 1408,  've0/1/2.2938' -> 2938."""
-    if not name:
-        return None
-    text = str(name).strip()
-    sub = SUBIF_RE.search(text)
-    if sub:
-        try:
-            return int(sub.group(1))
-        except ValueError:
-            return None
-    match = VLAN_RE.match(text)
-    if match:
-        try:
-            return int(match.group(1))
-        except ValueError:
-            return None
+    for name in names:
+        if name in params and params[name] not in (None, ""):
+            return params[name]
+    lowered = {str(k).strip().lower(): v for k, v in params.items()}
+    for name in names:
+        value = lowered.get(name.lower())
+        if value not in (None, ""):
+            return value
     return None
 
 
-def parse_bytes_value(value):
-    """Licznik: int / '1234' / '8.5 GiB' / '(0,1234)' -> int (bajty)."""
+def extract_session_id(params):
+    """Acct-Session-Id z parametrów routera (SSH, gNMI, accel)."""
+    if not isinstance(params, dict):
+        return None
+    value = _pick(params, PARAM_ALIASES["session_id"])
+    if value:
+        return str(value).strip()
+    for key in ("_session_id", "acct-session-id", "acctsessionid", "sid"):
+        candidate = params.get(key)
+        if candidate:
+            return str(candidate).strip()
+    return None
+
+
+# ------------------------------------------------------------------ raw helpers
+def _norm_key(name):
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def _raw_map(raw):
+    return {_norm_key(k): v for k, v in (raw or {}).items()}
+
+
+def _as_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    match = FIRST_INT_RE.match(str(value))
+    return int(match.group()) if match else None
+
+
+def _as_counter(value):
+    """'(h,l)' | {'high':..,'low':..} | int | '1234' -> int (0 gdy brak)."""
     if value is None:
         return 0
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, (int, float)):
-        return int(value)
+    if isinstance(value, int):
+        return value
     if isinstance(value, dict):
         for high in ("high", "High", "hi"):
             if high in value:
                 try:
-                    return (int(value[high]) << 32) + int(value.get("low")
-                                                            or value.get("Low") or 0)
+                    return (int(value[high]) << 32) + int(
+                        value.get("low") or value.get("Low") or 0)
                 except (TypeError, ValueError):
                     return 0
+        for sub in ("value", "bytes", "packets", "count"):
+            if sub in value:
+                return _as_counter(value[sub])
         return 0
-    text = str(value).strip()
-    pair = re.fullmatch(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", text)
-    if pair:
-        return (int(pair.group(1)) << 32) + int(pair.group(2))
-    match = re.match(r"^\s*([\d.,]+)\s*([KMGTPE]?i?B)?\s*$", text, re.I)
-    if not match:
-        digits = re.search(r"\d+", text)
-        return int(digits.group()) if digits else 0
-    number = float(match.group(1).replace(",", "."))
-    unit = (match.group(2) or "").lower()
-    mult = {"": 1, "b": 1, "kb": 1000, "kib": 1024, "mb": 1000 ** 2, "mib": 1024 ** 2,
-            "gb": 1000 ** 3, "gib": 1024 ** 3, "tb": 1000 ** 4, "tib": 1024 ** 4,
-            "pb": 1000 ** 5, "pib": 1024 ** 5}.get(unit, 1)
-    return int(number * mult)
+    text = str(value)
+    match = COUNTER_RE.search(text)
+    if match:
+        return (int(match.group(1)) << 32) + int(match.group(2))
+    return _as_int(text) or 0
 
 
-def extract_session_id(params):
-    if not isinstance(params, dict):
+def _as_hms(value):
+    if value is None:
         return None
-    for key in ("Accounting session ID", "acct-session-id", "session_id",
-                "acct_session_id", "acctsessionid", "_session_id"):
-        value = params.get(key)
-        if value:
-            return str(value).strip()
-    raw = params.get("raw") or {}
-    if isinstance(raw, dict):
-        for key in ("_session_id", "Accounting session ID", "acct-session-id"):
-            value = raw.get(key)
-            if value:
-                return str(value).strip()
-    return None
+    text = str(value).strip()
+    days = 0
+    if "." in text:                       # accel: 58.12:41:32
+        head, _, tail = text.partition(".")
+        if head.isdigit():
+            days = int(head)
+            text = tail
+    try:
+        h, m, s = (int(x) for x in text.split(":"))
+    except (AttributeError, ValueError):
+        return None
+    return days * 86400 + h * 3600 + m * 60 + s
 
 
 # ------------------------------------------------------------------ model
@@ -249,11 +238,10 @@ class ClientPPPoE:
     pppoe_ip6: str | None = None
     pppoe_ip6_dp: str | None = None
     mac: str = ""
-    iface: str = ""                    # interfejs klienta
-    uplink_iface: str | None = None    # interfejs zbiorczy (vlanXXXX / VE...)
-    vlan: int | None = None
+    iface: str = ""
+    parent_iface: str | None = None
     user_group: str | None = None
-    band: str | None = None            # "down/up" kbps
+    band: str | None = None
     state: str | None = None
     started: bool | None = None
     canceled: bool | None = None
@@ -281,26 +269,7 @@ class ClientPPPoE:
     collected_at: float | None = None
     seen_at: float | None = None
 
-    # -------------------------------------------------------------- normalizacja
-    def normalize(self):
-        self.pppoe_ip = clean_ip4(self.pppoe_ip) or (self.pppoe_ip or "")
-        self.pppoe_ip6 = norm_prefix(self.pppoe_ip6)
-        self.pppoe_ip6_dp = norm_prefix(self.pppoe_ip6_dp)
-        self.iface = (self.iface or "").strip().lower()
-        if not self.uplink_iface:
-            self.uplink_iface = self.iface or None
-        else:
-            self.uplink_iface = self.uplink_iface.strip().lower()
-        if self.vlan is None:
-            self.vlan = iface_vlan(self.uplink_iface or self.iface)
-        return self
-
-    @property
-    def group_iface(self):
-        """Klucz grupowania statystyk per interfejs zbiorczy."""
-        return (self.uplink_iface or self.iface or "-")
-
-    # -------------------------------------------------------------- huawei params
+    # -------------------------------------------------------------- router
     def apply_huawei_params(self, params, kbyte_bytes=KILOBYTE_BYTES):
         if not params:
             return self
@@ -315,8 +284,10 @@ class ClientPPPoE:
         if remain is not None:
             self.time_remain = remain
         sid = extract_session_id(params)
-        if sid and not self.session_id:
+        if sid:
             self.session_id = sid
+        if not self.uptime:
+            self.uptime = _as_hms(_pick(params, PARAM_ALIASES["uptime"]))
         for key, value in (params or {}).items():
             match = REALTIME_RE.match(str(key).strip())
             if not match:
@@ -325,7 +296,114 @@ class ClientPPPoE:
             if kbps is not None:
                 self.rates["%s_%s" % (match.group(1).lower(),
                                       match.group(2).lower())] = kbps
-        return self.normalize()
+        return self
+
+    def backfill_from_raw(self):
+        """Uzupelnia braki na podstawie self.raw (SSH / gNMI / accel / telemetria).
+
+        Idempotentne; wolane przy odczycie cache (diagnostyka) - dzieki temu
+        predkosci, liczniki i uptime sa dostepne niezaleznie od tego, ktory
+        builder wypelnil obiekt.
+        """
+        raw = self.raw or {}
+        if not raw:
+            return self
+        m = _raw_map(raw)
+
+        def get(name):
+            return m.get(_norm_key(name))
+
+        if not self.username:
+            self.username = str(get("User name") or get("username") or "").strip().lower()
+        if not self.session_id:
+            sid = extract_session_id(raw) or get("acct-session-id") or get("acctsessionid")
+            if sid:
+                self.session_id = str(sid).strip()
+        if not self.iface:
+            self.iface = str(get("ifname") or get("User access interface")
+                             or get("access-interface") or "").strip().lower()
+        if not self.parent_iface:
+            parent = (get("_inbound_if") or get("inbound-if") or get("inboundif")
+                      or get("User access interface") or get("access-interface")
+                      or self.iface)
+            if parent:
+                self.parent_iface = str(parent).strip().lower()
+        if not self.user_group:
+            group = clean_value(get("User-Group") or get("usr-grp-name"))
+            if group:
+                self.user_group = group
+        if not self.uptime:
+            self.uptime = _as_hms(get("Online time (h:min:sec)") or get("acc-onlinetime")
+                                  or get("online-time") or get("onlinetime"))
+
+        # liczniki: SSH ("Down bytes number(high,low)") i gNMI (ip4-flw-dn-st-byt)
+        if not self.rx_bytes:
+            value = (_as_counter(get("Down bytes number(high,low)"))
+                     + _as_counter(get("IPV6 Down bytes number(high,low)"))
+                     + _as_counter(get("ip4-flw-dn-st-byt"))
+                     + _as_counter(get("ip6-flw-dn-st-byt")))
+            if not value:
+                value = _as_counter(get("rx-bytes-raw") or get("rx-bytes")
+                                    or get("rx_bytes_raw"))
+            self.rx_bytes = int(value or 0)
+        if not self.tx_bytes:
+            value = (_as_counter(get("Up bytes number(high,low)"))
+                     + _as_counter(get("IPV6 Up bytes number(high,low)"))
+                     + _as_counter(get("ip4-flw-up-st-byt"))
+                     + _as_counter(get("ip6-flw-up-st-byt")))
+            if not value:
+                value = _as_counter(get("tx-bytes-raw") or get("tx-bytes")
+                                    or get("tx_bytes_raw"))
+            self.tx_bytes = int(value or 0)
+        if not self.rx_pkts:
+            self.rx_pkts = int(_as_counter(get("Down packets number(high,low)"))
+                               + _as_counter(get("IPV6 Down packets number(high,low)"))
+                               + _as_counter(get("ip4-flw-dn-st-pkt"))
+                               + _as_counter(get("ip6-flw-dn-st-pkt"))
+                               + _as_counter(get("rx-pkts")))
+        if not self.tx_pkts:
+            self.tx_pkts = int(_as_counter(get("Up packets number(high,low)"))
+                               + _as_counter(get("IPV6 Up packets number(high,low)"))
+                               + _as_counter(get("ip4-flw-up-st-pkt"))
+                               + _as_counter(get("ip6-flw-up-st-pkt"))
+                               + _as_counter(get("tx-pkts")))
+
+        # IPv6 ND i PD niezaleznie (klient moze miec tylko jedno z nich)
+        if not self.pppoe_ip6:
+            value = clean_value(get("User IPv6 NDRA Prefix") or get("ipv6lla-addr-prefix")
+                                or get("ipv6lla-addr-pre") or get("ip6"))
+            if value:
+                try:
+                    self.pppoe_ip6 = str(ip_network_safe(value))
+                except Exception:
+                    self.pppoe_ip6 = None
+        if not self.pppoe_ip6_dp:
+            value = clean_value(get("User IPv6 PD Prefix") or get("ipv6-pd-addr-prefix")
+                                or get("ipv6-pd-addr-pre") or get("ip6-dp"))
+            if value:
+                try:
+                    self.pppoe_ip6_dp = str(ip_network_safe(value))
+                except Exception:
+                    self.pppoe_ip6_dp = None
+
+        # predkosci realtime (SSH: "16 kbyte/min", gNMI: ip4-acct-up-flw)
+        if not self.rates:
+            pairs = (
+                ("ipv4_inbound", ("Ipv4 Realtime speed inbound", "ip4-acct-up-flw")),
+                ("ipv4_outbound", ("Ipv4 Realtime speed outbound", "ip4-acct-dn-flw")),
+                ("ipv6_inbound", ("Ipv6 Realtime speed inbound", "ip6-acct-up-flw")),
+                ("ipv6_outbound", ("Ipv6 Realtime speed outbound", "ip6-acct-dn-flw")),
+            )
+            for key, names in pairs:
+                value = get(names[0])
+                if value is None:
+                    value = get(names[1])
+                if value is None:
+                    continue
+                kbps = kbyte_per_min_to_kbps(value)
+                if kbps is not None:
+                    self.rates[key] = kbps
+        return self
 
     # -------------------------------------------------------------- baza
     def merge_db(self, other):
@@ -339,8 +417,6 @@ class ClientPPPoE:
             self.band = getattr(other, "band", None)
         if self.started is None:
             self.started = getattr(other, "started", None)
-        if not self.session_id:
-            self.session_id = getattr(other, "session_id", None)
         merged = dict(self.db or {})
         for key in ("id", "client_id", "username", "description", "band",
                     "started", "src"):
@@ -348,8 +424,9 @@ class ClientPPPoE:
             if value is not None:
                 merged[key] = value
         merged.setdefault("src", getattr(other, "src", None))
-        if (self.db or {}).get("customer") and "customer" not in merged:
-            merged["customer"] = self.db["customer"]
+        previous = (self.db or {}).get("customer")
+        if previous and "customer" not in merged:
+            merged["customer"] = previous
         self.db = merged
         return self
 
@@ -361,7 +438,7 @@ class ClientPPPoE:
         self.db = data
         return self
 
-    # -------------------------------------------------------------- realtime
+    # -------------------------------------------------------------- predkosci
     def rate(self, family="ipv4", direction="inbound"):
         return self.rates.get("%s_%s" % (family, direction))
 
@@ -373,11 +450,11 @@ class ClientPPPoE:
 
     @property
     def download_kbps(self):
-        return ((self.rate_download("ipv4") or 0) + (self.rate_download("ipv6") or 0))
+        return (self.rate_download("ipv4") or 0) + (self.rate_download("ipv6") or 0)
 
     @property
     def upload_kbps(self):
-        return ((self.rate_upload("ipv4") or 0) + (self.rate_upload("ipv6") or 0))
+        return (self.rate_upload("ipv4") or 0) + (self.rate_upload("ipv6") or 0)
 
     def rate_text(self, family=None):
         if family:
@@ -385,36 +462,12 @@ class ClientPPPoE:
             up = self.rate_upload(family)
             if down is None and up is None:
                 return "-"
-            return "down %s / up %s kbps" % (down or 0, up or 0)
+            return "download %s / upload %s kbps" % (down or 0, up or 0)
         if not self.rates:
             return "-"
-        return "down %s / up %s kbps" % (self.download_kbps, self.upload_kbps)
+        return "download %s / upload %s kbps" % (self.download_kbps,
+                                                 self.upload_kbps)
 
-    def apply_deltas(self, prev, dt):
-        """prev=(rx,tx,ipv4_rx,ipv4_tx) z poprzedniego cyklu -> uzupełnia rates.
-
-        rx = od klienta (upload/inbound), tx = do klienta (download/outbound).
-        """
-        try:
-            dt = float(dt)
-        except (TypeError, ValueError):
-            return self
-        if dt <= 0 or not prev:
-            return self
-        try:
-            p_rx, p_tx = int(prev[0]), int(prev[1])
-        except (TypeError, IndexError, ValueError):
-            return self
-        rx, tx = int(self.rx_bytes or 0), int(self.tx_bytes or 0)
-        if rx >= p_rx:
-            kbps = (rx - p_rx) * 8.0 / dt / 1000.0
-            self.rates.setdefault("ipv4_inbound", int(round(kbps)))
-        if tx >= p_tx:
-            kbps = (tx - p_tx) * 8.0 / dt / 1000.0
-            self.rates.setdefault("ipv4_outbound", int(round(kbps)))
-        return self
-
-    # -------------------------------------------------------------- band
     def band_pair(self):
         if not self.band:
             return None, None
@@ -484,18 +537,17 @@ class ClientPPPoE:
                              item.get("port_end"))
 
     def raw_rows(self):
-        return [[k, v] for k, v in sorted(self.raw.items()) if not str(k).startswith("_")]
+        return [[k, v] for k, v in sorted(self.raw.items())
+                if not str(k).startswith("_")]
 
     # -------------------------------------------------------------- serializacja
     def to_dict(self, include_raw=True):
         data = asdict(self)
         data["uptime_human"] = self.uptime_human()
+        data["band"] = self.band
         data["firewall"] = list(self.firewall or [])
         data["download_kbps"] = self.download_kbps
         data["upload_kbps"] = self.upload_kbps
-        data["rx_total"] = int(self.rx_bytes or 0)
-        data["tx_total"] = int(self.tx_bytes or 0)
-        data["group_iface"] = self.group_iface
         if not include_raw:
             data["raw"] = {}
         return data
@@ -503,14 +555,22 @@ class ClientPPPoE:
     @classmethod
     def from_dict(cls, data):
         known = set(cls.__dataclass_fields__)
-        obj = cls(**{k: v for k, v in (data or {}).items() if k in known})
-        return obj.normalize()
+        return cls(**{k: v for k, v in (data or {}).items() if k in known})
 
     def short(self):
-        return "%s@%s band=%s src=%s" % (self.username, self.pppoe_ip, self.band, self.src)
+        return "%s@%s band=%s src=%s" % (self.username, self.pppoe_ip,
+                                         self.band, self.src)
 
     def __repr__(self):
         return "<ClientPPPoE %s>" % self.short()
 
 
-# ----------------------------------------------------------------
+def ip_network_safe(value):
+    """'2A00::/0' -> None (nieznany prefiks), '2a00::1/64' -> '2a00::/64'."""
+    import ipaddress
+    text = str(value).strip()
+    network = ipaddress.ip_network(text, strict=False) if "/" in text else \
+        ipaddress.ip_network(text + "/128", strict=False)
+    if network.prefixlen == 0:
+        raise ValueError("prefix /0")
+    return network
