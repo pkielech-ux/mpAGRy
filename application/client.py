@@ -1,27 +1,45 @@
-"""Model sesji PPPoE: dane z routera (raw) + bazy (db) + NAT + realtime.
+"""Model sesji PPPoE + wspolne helpery normalizacji (client / router / accel).
 
 Konwencje:
   band         - kanonicznie "down/up" [kbps]
   uptime       - ZAWSZE sekundy
   rates        - {'ipv4_inbound': kbps, ...}
-                 inbound  = upload  (ruch OD klienta)
+                 inbound  = upload   (ruch OD klienta)
                  outbound = download (ruch DO klienta)
-  iface        - interfejs klienta (accel: pppXXX, NE: Virtual-Ethernet0/2/2.2912)
+  iface        - interfejs klienta (accel: ppp240, NE: Virtual-Ethernet0/2/2.2912)
   parent_iface - interfejs globalny do statystyk per VLAN
-                 (accel: 'inbound-if' np. vlan1426, NE: ten sam co iface)
+                 (accel: 'inbound-if' np. vlan1426, NE: to samo co iface)
+
+Helpery wspoldzielone z router.py:
+  clean_ip4(value)          -> '10.16.66.51' | None   (MAC, 0.0.0.0, /32 - odrzucane)
+  norm_prefix(value)        -> '2a00:c020::/64' | None (tylko IPv6, /0 odrzucane)
+  iface_vlan(value)         -> 2912 | 1426 | None     (VLAN z nazwy interfejsu)
+  iface_parent(iface, inb)  -> globalny interfejs
+  parse_bytes_value(value)  -> int (bajty; '1.8 GiB', '(0,1234)', 12345)
+  parse_uptime_seconds(v)   -> int (sekundy; '85.06:13:44', '01:24:02')
+  parse_rate_value(value)   -> 'down/up' (kbps)
+  extract_session_id(params)-> Acct-Session-Id | None
+
+CLI (szybka weryfikacja helperow):
+  python3 -m application.client --selftest
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 
 KILOBYTE_BYTES = int(os.environ.get("MPAGR_KILOBYTE_BYTES", "1024") or 1024)
+
 REALTIME_RE = re.compile(r"^(ipv4|ipv6)\s+realtime\s+speed\s+(inbound|outbound)$", re.I)
 FIRST_INT_RE = re.compile(r"^\s*(\d+)")
 SUFFIX_RE = re.compile(r"\(.*?\)\s*$")
 COUNTER_RE = re.compile(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)")
+MAC_RE = re.compile(r"^[0-9a-f]{2}([:-]?[0-9a-f]{2}){5}$", re.I)
+VLAN_DOT_RE = re.compile(r"\.(\d{1,5})$")
+VLAN_NAME_RE = re.compile(r"(?:vlan|vlanif)[-_:]?(\d{1,5})\b", re.I)
 
 PARAM_ALIASES = {
     "user_group": ("User-Group", "User Group", "User-group", "UserGroup", "User group",
@@ -31,17 +49,27 @@ PARAM_ALIASES = {
     "time_remain": ("Time remained(s)", "Time remained", "Time remain(s)",
                     "Time Remained(s)", "Time remained (s)", "tim-remain"),
     "session_id": ("Accounting session ID", "Acct-Session-Id", "acct-session-id",
-                   "session_id", "acct_session_id", "acctsessionid", "acct-session-id",
-                   "acct-session"),
+                   "session_id", "acct_session_id", "acctsessionid", "acct-session"),
     "uptime": ("Online time (h:min:sec)", "acc-onlinetime", "online-time", "onlinetime"),
     "iface": ("User access interface", "access-interface", "ifname"),
 }
 
 _TIME_UNITS = (("day", 86400), ("hour", 3600), ("hr", 3600), ("min", 60), ("sec", 1))
 
+_BYTE_UNITS = {
+    "": 1, "b": 1, "byte": 1, "bytes": 1,
+    "k": 1024, "kb": 1024, "kib": 1024,
+    "m": 1024 ** 2, "mb": 1024 ** 2, "mib": 1024 ** 2,
+    "g": 1024 ** 3, "gb": 1024 ** 3, "gib": 1024 ** 3,
+    "t": 1024 ** 4, "tb": 1024 ** 4, "tib": 1024 ** 4,
+    "p": 1024 ** 5, "pb": 1024 ** 5, "pib": 1024 ** 5,
+}
+_BYTES_RE = re.compile(r"^\s*([\d.,]+)\s*([A-Za-z]*)\s*$")
+
 
 # ------------------------------------------------------------------ formatowanie
 def human_duration(seconds):
+    """3600 -> '01:00:00', 90061 -> '1d 01:01:01'."""
     if seconds is None:
         return None
     try:
@@ -58,6 +86,7 @@ def human_duration(seconds):
 
 
 def human_duration_long(seconds):
+    """1008 -> '16 min 48 s'."""
     if seconds is None:
         return None
     try:
@@ -94,6 +123,7 @@ def human_bytes(value):
 
 
 def first_int(value):
+    """'7440 kbyte/min' -> 7440; '1008(s)' -> 1008."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -103,6 +133,7 @@ def first_int(value):
 
 
 def kbyte_per_min_to_kbps(value, kbyte_bytes=KILOBYTE_BYTES):
+    """'7440 kbyte/min' -> kbps (x1024 B x8 / 60 s / 1000)."""
     number = first_int(value)
     if number is None:
         return None
@@ -110,6 +141,7 @@ def kbyte_per_min_to_kbps(value, kbyte_bytes=KILOBYTE_BYTES):
 
 
 def clean_value(value):
+    """Usuwa dopisek '(Radius)' i zamienia brak wartosci ('-', '') na None."""
     if value is None:
         return None
     text = SUFFIX_RE.sub("", str(value)).strip()
@@ -117,6 +149,7 @@ def clean_value(value):
 
 
 def parse_time_limit(value):
+    """'1200 second(Radius)' -> (1200, 'Radius')."""
     if value is None or value == "":
         return None, None
     text = str(value).strip()
@@ -149,8 +182,195 @@ def _pick(params, names):
     return None
 
 
+# ------------------------------------------------------------------ helpery: adresy
+def clean_mac(value):
+    """'d4b7-09cb-d55c' | 'd4:b7:09:cb:d5:5c' -> 'd4b709cbd55c' | ''."""
+    text = str(value or "").strip().lower()
+    if not text or text in ("-", "0", "none"):
+        return ""
+    digits = re.sub(r"[^0-9a-f]", "", text)
+    return digits if len(digits) == 12 else text
+
+
+def clean_ip4(value):
+    """Poprawny IPv4 albo None.
+
+    Akceptuje: '10.16.66.51', '10.16.66.51/32', '10.16.66.51(Radius)',
+    IPv4Address/IPv4Interface. Odrzuca: MAC-i, IPv6, 0.0.0.0, 255.255.255.255.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, ipaddress.IPv4Interface):
+        return str(value.ip)
+    if isinstance(value, ipaddress.IPv4Address):
+        return str(value)
+
+    text = SUFFIX_RE.sub("", str(value).strip())
+    text = text.split("/")[0].strip()
+    if not text or text.lower() in ("-", "none", "n/a", "0.0.0.0", "255.255.255.255"):
+        return None
+    if ":" in text or MAC_RE.match(text):
+        return None
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+
+
+def norm_prefix(value):
+    """Prefiks IPv6 w postaci sieci: '2a00::1/64' -> '2a00::/64'.
+
+    Zwraca None dla: IPv4, pustych wartosci, smieci i prefiksu /0
+    (gNMI podaje /0 dla leasingu 'Released' - to nie jest prawdziwy prefiks).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (ipaddress.IPv6Network, ipaddress.IPv6Interface)):
+        network = value.network if isinstance(value, ipaddress.IPv6Interface) else value
+        return None if network.prefixlen == 0 else str(network)
+
+    text = SUFFIX_RE.sub("", str(value).strip()).lower()
+    if not text or text in ("-", "::", "none", "0", "n/a", "null"):
+        return None
+    if ":" not in text:                       # IPv4 nigdy nie jest prefiksem v6
+        return None
+    if "/" not in text:
+        text += "/128"
+    try:
+        network = ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return None
+    if network.version != 6 or network.prefixlen == 0:
+        return None
+    return str(network)
+
+
+def iface_vlan(value):
+    """VLAN z nazwy interfejsu: 'Virtual-Ethernet0/2/2.2912' -> 2912.
+
+    Obsluguje tez 'vlan1426', 'Vlanif300', 'Eth-Trunk34.26'.
+    'ppp240' -> None (to nie jest VLAN).
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    match = VLAN_DOT_RE.search(text)
+    if match:
+        return int(match.group(1))
+    match = VLAN_NAME_RE.search(text)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def iface_parent(iface, inbound=None):
+    """Interfejs globalny: dla accela 'inbound-if', inaczej nazwa interfejsu."""
+    parent = str(inbound or "").strip().lower()
+    if parent and parent not in ("-", "none"):
+        return parent
+    text = str(iface or "").strip().lower()
+    return text or None
+
+
+# ------------------------------------------------------------------ helpery: liczby
+def parse_bytes_value(value):
+    """Ruch/licznik -> int (bajty).
+
+    '1.8 GiB' -> 1932735283, '48.7 GiB', '134.1 GiB', '788.8 KiB',
+    '(0,1234)' / {'high':0,'low':1234} -> 1234, 12345 -> 12345.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, dict):
+        for high in ("high", "High", "hi"):
+            if high in value:
+                try:
+                    return (int(value[high]) << 32) + int(
+                        value.get("low") or value.get("Low") or 0)
+                except (TypeError, ValueError):
+                    return None
+        for key in ("value", "bytes", "packets", "count"):
+            if key in value:
+                return parse_bytes_value(value[key])
+        return None
+
+    text = str(value).strip()
+    if not text or text.lower() in ("-", "none", "n/a", "null"):
+        return None
+
+    match = COUNTER_RE.search(text)           # (high,low)
+    if match:
+        return (int(match.group(1)) << 32) + int(match.group(2))
+
+    match = _BYTES_RE.match(text)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1).replace(",", "."))
+    except ValueError:
+        return None
+    unit = (match.group(2) or "").lower()
+    return int(round(number * _BYTE_UNITS.get(unit, 1)))
+
+
+def parse_uptime_seconds(value):
+    """Uptime w sekundach.
+
+    accel: '85.06:13:44' (85 dni 06:13:44), NE: '21:45:14',
+    '1 day, 02:03:04', '3600'.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+
+    text = str(value).strip()
+    if not text or text.lower() in ("-", "n/a", "unknown", "none"):
+        return None
+
+    match = re.match(r"^(\d+)\.(\d{1,2}):(\d{1,2}):(\d{1,2})$", text)
+    if match:
+        days, hours, minutes, seconds = (int(x) for x in match.groups())
+        return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+    match = re.match(r"^(\d+)\s*d(?:ay)?s?[, ]\s*(\d{1,2}):(\d{1,2}):(\d{1,2})$",
+                     text, re.I)
+    if match:
+        days, hours, minutes, seconds = (int(x) for x in match.groups())
+        return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+    match = re.match(r"^(\d{1,4}):(\d{1,2}):(\d{1,2})$", text)
+    if match:
+        hours, minutes, seconds = (int(x) for x in match.groups())
+        return hours * 3600 + minutes * 60 + seconds
+
+    match = re.match(r"^(\d{1,4}):(\d{1,2})$", text)
+    if match:
+        minutes, seconds = (int(x) for x in match.groups())
+        return minutes * 60 + seconds
+
+    match = re.match(r"^(\d+)$", text)
+    return int(match.group(1)) if match else None
+
+
+def parse_rate_value(value):
+    """'358400/35840' | '1024(kbps)' -> 'down/up' w kbps (albo None)."""
+    if value is None:
+        return None
+    numbers = re.findall(r"\d+", str(value))
+    if len(numbers) >= 2:
+        return "%s/%s" % (numbers[0], numbers[1])
+    if len(numbers) == 1:
+        return "%s/%s" % (numbers[0], numbers[0])
+    return None
+
+
 def extract_session_id(params):
-    """Acct-Session-Id z parametrów routera (SSH, gNMI, accel)."""
+    """Acct-Session-Id z parametrow routera (SSH, gNMI, accel)."""
     if not isinstance(params, dict):
         return None
     value = _pick(params, PARAM_ALIASES["session_id"])
@@ -163,7 +383,19 @@ def extract_session_id(params):
     return None
 
 
-# ------------------------------------------------------------------ raw helpers
+# ------------------------------------------------------------------ aliasy zgodnosci
+# (rozne moduly uzywaly roznych nazw - zostawiamy wszystkie)
+norm4 = clean_ip4
+norm6 = norm_prefix
+normalize_ipv4 = clean_ip4
+normalize_prefix = norm_prefix
+parse_uptime = parse_uptime_seconds
+parse_rate = parse_rate_value
+parse_bytes = parse_bytes_value
+ip_network_safe = norm_prefix
+
+
+# ------------------------------------------------------------------ internals
 def _norm_key(name):
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
@@ -175,9 +407,7 @@ def _raw_map(raw):
 def _as_int(value):
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
+    if isinstance(value, (int, float)):
         return int(value)
     match = FIRST_INT_RE.match(str(value))
     return int(match.group()) if match else None
@@ -211,20 +441,7 @@ def _as_counter(value):
 
 
 def _as_hms(value):
-    if value is None:
-        return None
-    text = str(value).strip()
-    days = 0
-    if "." in text:                       # accel: 58.12:41:32
-        head, _, tail = text.partition(".")
-        if head.isdigit():
-            days = int(head)
-            text = tail
-    try:
-        h, m, s = (int(x) for x in text.split(":"))
-    except (AttributeError, ValueError):
-        return None
-    return days * 86400 + h * 3600 + m * 60 + s
+    return parse_uptime_seconds(value)
 
 
 # ------------------------------------------------------------------ model
@@ -271,6 +488,7 @@ class ClientPPPoE:
 
     # -------------------------------------------------------------- router
     def apply_huawei_params(self, params, kbyte_bytes=KILOBYTE_BYTES):
+        """Uzupelnia User-Group, limit czasu, session_id i realtime."""
         if not params:
             return self
         group = clean_value(_pick(params, PARAM_ALIASES["user_group"]))
@@ -287,7 +505,7 @@ class ClientPPPoE:
         if sid:
             self.session_id = sid
         if not self.uptime:
-            self.uptime = _as_hms(_pick(params, PARAM_ALIASES["uptime"]))
+            self.uptime = parse_uptime_seconds(_pick(params, PARAM_ALIASES["uptime"]))
         for key, value in (params or {}).items():
             match = REALTIME_RE.match(str(key).strip())
             if not match:
@@ -301,9 +519,8 @@ class ClientPPPoE:
     def backfill_from_raw(self):
         """Uzupelnia braki na podstawie self.raw (SSH / gNMI / accel / telemetria).
 
-        Idempotentne; wolane przy odczycie cache (diagnostyka) - dzieki temu
-        predkosci, liczniki i uptime sa dostepne niezaleznie od tego, ktory
-        builder wypelnil obiekt.
+        Idempotentne; wolane przy odczycie cache - predkosci, liczniki i uptime
+        sa dostepne niezaleznie od tego, ktory builder wypelnil obiekt.
         """
         raw = self.raw or {}
         if not raw:
@@ -324,8 +541,7 @@ class ClientPPPoE:
                              or get("access-interface") or "").strip().lower()
         if not self.parent_iface:
             parent = (get("_inbound_if") or get("inbound-if") or get("inboundif")
-                      or get("User access interface") or get("access-interface")
-                      or self.iface)
+                      or get("User access interface") or get("access-interface"))
             if parent:
                 self.parent_iface = str(parent).strip().lower()
         if not self.user_group:
@@ -333,8 +549,10 @@ class ClientPPPoE:
             if group:
                 self.user_group = group
         if not self.uptime:
-            self.uptime = _as_hms(get("Online time (h:min:sec)") or get("acc-onlinetime")
-                                  or get("online-time") or get("onlinetime"))
+            self.uptime = parse_uptime_seconds(get("Online time (h:min:sec)")
+                                               or get("acc-onlinetime")
+                                               or get("online-time")
+                                               or get("onlinetime"))
 
         # liczniki: SSH ("Down bytes number(high,low)") i gNMI (ip4-flw-dn-st-byt)
         if not self.rx_bytes:
@@ -343,8 +561,8 @@ class ClientPPPoE:
                      + _as_counter(get("ip4-flw-dn-st-byt"))
                      + _as_counter(get("ip6-flw-dn-st-byt")))
             if not value:
-                value = _as_counter(get("rx-bytes-raw") or get("rx-bytes")
-                                    or get("rx_bytes_raw"))
+                value = parse_bytes_value(get("rx-bytes-raw") or get("rx-bytes")
+                                          or get("rx_bytes_raw")) or 0
             self.rx_bytes = int(value or 0)
         if not self.tx_bytes:
             value = (_as_counter(get("Up bytes number(high,low)"))
@@ -352,8 +570,8 @@ class ClientPPPoE:
                      + _as_counter(get("ip4-flw-up-st-byt"))
                      + _as_counter(get("ip6-flw-up-st-byt")))
             if not value:
-                value = _as_counter(get("tx-bytes-raw") or get("tx-bytes")
-                                    or get("tx_bytes_raw"))
+                value = parse_bytes_value(get("tx-bytes-raw") or get("tx-bytes")
+                                          or get("tx_bytes_raw")) or 0
             self.tx_bytes = int(value or 0)
         if not self.rx_pkts:
             self.rx_pkts = int(_as_counter(get("Down packets number(high,low)"))
@@ -368,23 +586,18 @@ class ClientPPPoE:
                                + _as_counter(get("ip6-flw-up-st-pkt"))
                                + _as_counter(get("tx-pkts")))
 
-        # IPv6 ND i PD niezaleznie (klient moze miec tylko jedno z nich)
+        # IPv6 ND i PD NIEZALEZNIE (klient moze miec tylko PD albo tylko ND)
         if not self.pppoe_ip6:
-            value = clean_value(get("User IPv6 NDRA Prefix") or get("ipv6lla-addr-prefix")
-                                or get("ipv6lla-addr-pre") or get("ip6"))
-            if value:
-                try:
-                    self.pppoe_ip6 = str(ip_network_safe(value))
-                except Exception:
-                    self.pppoe_ip6 = None
+            self.pppoe_ip6 = norm_prefix(get("User IPv6 NDRA Prefix")
+                                         or get("ipv6lla-addr-prefix")
+                                         or get("ipv6lla-addr-pre") or get("ip6"))
         if not self.pppoe_ip6_dp:
-            value = clean_value(get("User IPv6 PD Prefix") or get("ipv6-pd-addr-prefix")
-                                or get("ipv6-pd-addr-pre") or get("ip6-dp"))
-            if value:
-                try:
-                    self.pppoe_ip6_dp = str(ip_network_safe(value))
-                except Exception:
-                    self.pppoe_ip6_dp = None
+            self.pppoe_ip6_dp = norm_prefix(get("User IPv6 PD Prefix")
+                                            or get("ipv6-pd-addr-prefix")
+                                            or get("ipv6-pd-addr-pre") or get("ip6-dp"))
+
+        # IPv4: napraw ewentualne '10.16.66.51/32' i odrzuc smieci
+        self.pppoe_ip = clean_ip4(self.pppoe_ip) or self.pppoe_ip
 
         # predkosci realtime (SSH: "16 kbyte/min", gNMI: ip4-acct-up-flw)
         if not self.rates:
@@ -407,6 +620,7 @@ class ClientPPPoE:
 
     # -------------------------------------------------------------- baza
     def merge_db(self, other):
+        """Uzupelnia braki danymi z bazy (ISAS/MMS) - MUTUJE self."""
         if other is None:
             return self
         if self.client_id is None:
@@ -443,9 +657,11 @@ class ClientPPPoE:
         return self.rates.get("%s_%s" % (family, direction))
 
     def rate_download(self, family="ipv4"):
+        """Realtime download [kbps] = 'outbound' na NE8000 (ruch do klienta)."""
         return self.rate(family, "outbound")
 
     def rate_upload(self, family="ipv4"):
+        """Realtime upload [kbps] = 'inbound' na NE8000 (ruch od klienta)."""
         return self.rate(family, "inbound")
 
     @property
@@ -565,12 +781,76 @@ class ClientPPPoE:
         return "<ClientPPPoE %s>" % self.short()
 
 
-def ip_network_safe(value):
-    """'2A00::/0' -> None (nieznany prefiks), '2a00::1/64' -> '2a00::/64'."""
-    import ipaddress
-    text = str(value).strip()
-    network = ipaddress.ip_network(text, strict=False) if "/" in text else \
-        ipaddress.ip_network(text + "/128", strict=False)
-    if network.prefixlen == 0:
-        raise ValueError("prefix /0")
-    return network
+# ------------------------------------------------------------------ selftest
+def _selftest():
+    ok = True
+
+    def check(name, condition, detail=""):
+        nonlocal ok
+        if condition:
+            print("[OK  ] %-42s %s" % (name, detail))
+        else:
+            ok = False
+            print("[FAIL] %-42s %s" % (name, detail))
+
+    check("clean_ip4 proste", clean_ip4("10.16.66.51") == "10.16.66.51")
+    check("clean_ip4 /32", clean_ip4("10.16.66.51/32") == "10.16.66.51")
+    check("clean_ip4 (Radius)", clean_ip4("10.16.66.51(Radius)") == "10.16.66.51")
+    check("clean_ip4 MAC -> None", clean_ip4("f4:92:bf:ab:35:b8") is None)
+    check("clean_ip4 broadcast -> None", clean_ip4("255.255.255.255") is None)
+    check("clean_ip4 0.0.0.0 -> None", clean_ip4("0.0.0.0") is None)
+    check("clean_ip4 IPv6 -> None", clean_ip4("2a00:c020::1") is None)
+
+    check("norm_prefix /64", norm_prefix("2a00:c020:80fe:11e7::/64")
+          == "2a00:c020:80fe:11e7::/64")
+    check("norm_prefix host", norm_prefix("2A00:C020:80FE:11E7::1")
+          == "2a00:c020:80fe:11e7::1/128")
+    check("norm_prefix /0 -> None", norm_prefix("2a00:c020:80fe:11e7::/0") is None)
+    check("norm_prefix IPv4 -> None", norm_prefix("178.219.142.203") is None)
+    check("norm_prefix smiec -> None", norm_prefix("-") is None)
+
+    check("iface_vlan NE", iface_vlan("Virtual-Ethernet0/2/2.2912") == 2912)
+    check("iface_vlan accel", iface_vlan("vlan1426") == 1426)
+    check("iface_vlan vlanif", iface_vlan("Vlanif300") == 300)
+    check("iface_vlan trunk", iface_vlan("Eth-Trunk34.26") == 26)
+    check("iface_vlan ppp -> None", iface_vlan("ppp240") is None)
+
+    check("parse_bytes GiB", parse_bytes_value("1.8 GiB") == int(round(1.8 * 1024 ** 3)),
+          str(parse_bytes_value("1.8 GiB")))
+    check("parse_bytes KiB", parse_bytes_value("788.8 KiB") == int(round(788.8 * 1024)))
+    check("parse_bytes int", parse_bytes_value(12345) == 12345)
+    check("parse_bytes counter", parse_bytes_value("(0,1234)") == 1234)
+    check("parse_bytes dict",
+          parse_bytes_value({"high": 1, "low": 2}) == (1 << 32) + 2)
+
+    check("uptime accel", parse_uptime_seconds("85.06:13:44")
+          == 85 * 86400 + 6 * 3600 + 13 * 60 + 44)
+    check("uptime NE", parse_uptime_seconds("21:45:14")
+          == 21 * 3600 + 45 * 60 + 14)
+    check("uptime 1 day", parse_uptime_seconds("1 day, 02:03:04")
+          == 86400 + 2 * 3600 + 3 * 60 + 4)
+
+    check("rate", parse_rate_value("358400/35840") == "358400/35840")
+    check("rate jedno", parse_rate_value("1024") == "1024/1024")
+
+    check("session_id",
+          extract_session_id({"Accounting session ID": "AGR34-AAA"}) == "AGR34-AAA")
+    check("session_id gNMI",
+          extract_session_id({"acct-session-id": "AGR35-BBB"}) == "AGR35-BBB")
+
+    check("iface_parent inbound",
+          iface_parent("ppp240", "vlan1426") == "vlan1426")
+    check("iface_parent fallback", iface_parent("GE0/1.10") == "ge0/1.10")
+
+    check("clean_mac", clean_mac("d4:b7:09:cb:d5:5c") == "d4b709cbd55c")
+
+    print("\n%s" % ("SELFTEST OK" if ok else "SELFTEST FAILED"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    import sys
+    if "--selftest" in sys.argv or len(sys.argv) == 1:
+        sys.exit(_selftest())
+    print(__doc__)
+    sys.exit(0)
