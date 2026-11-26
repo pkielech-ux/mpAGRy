@@ -371,17 +371,27 @@ class TelemetryAccessUsers(dict):
             out.extend(self.duplicates.get(params.get("User name"), []))
         return out
 
-
 # ------------------------------------------------------------------ store
 class TelemetryStore:
     def __init__(self, expire_factor=2.5, min_expire=120.0):
         self._lock = threading.RLock()
         self.expire_factor = float(expire_factor)
         self.min_expire = float(min_expire)
-        self._routers = {}
-        self._meta = {}
-        self._interval = {}
-        self.started_at = time.time()
+        self._routers: dict[str, dict] = {}
+        self._meta: dict[str, dict] = {}
+        self._interval: dict[str, float] = {}
+
+    # ---------------------------------------------------------- meta
+    def _meta_for(self, router, source="gnmi"):
+        """Bezpieczna inicjalizacja metadanych (naprawia KeyError 'notifications')."""
+        meta = self._meta.setdefault(router, {})
+        meta.setdefault("notifications", 0)
+        meta.setdefault("errors", 0)
+        meta.setdefault("last_error", None)
+        meta.setdefault("last_ingest", None)
+        meta.setdefault("last_ingest_size", 0)
+        meta.setdefault("source", source)
+        return meta
 
     def set_interval(self, router, seconds):
         self._interval[router] = max(10.0, float(seconds or 300))
@@ -389,20 +399,6 @@ class TelemetryStore:
     def expire_after(self, router):
         return max(self.min_expire,
                    self._interval.get(router, 300.0) * self.expire_factor)
-
-    def warmup_left(self, router):
-        """Ile sekund zostalo do konca okresu 'grace' (bez fallbacku na SSH)."""
-        cfg_left = self._meta.get(router, {}).get("warmup_until")
-        if cfg_left:
-            return max(0, int(cfg_left - time.time()))
-        interval = self._interval.get(router, 300.0)
-        deadline = self.started_at + interval + 30
-        return max(0, int(deadline - time.time()))
-
-    def set_warmup(self, router, seconds):
-        with self._lock:
-            meta = self._meta.setdefault(router, {})
-            meta["warmup_until"] = time.time() + float(seconds)
 
     # ---------------------------------------------------------- zapis
     def ingest_params(self, router, params_list, source="gnmi"):
@@ -422,15 +418,12 @@ class TelemetryStore:
                 if key not in bucket:
                     added += 1
                 bucket[key] = (params, now, router)
-            meta = self._meta.setdefault(router, {
-                "notifications": 0, "errors": 0, "last_error": None,
-                "last_ingest": None, "last_ingest_size": 0, "source": source,
-            })
-            meta["notifications"] += 1
+
+            meta = self._meta_for(router, source)
+            meta["notifications"] = int(meta.get("notifications") or 0) + 1
             meta["last_ingest"] = now
             meta["last_ingest_size"] = len(params_list or [])
             meta["source"] = source
-            meta.pop("warmup_until", None)
         return added
 
     def ingest_payload(self, router, payload, source="gnmi"):
@@ -444,7 +437,7 @@ class TelemetryStore:
 
     def mark_error(self, router, message):
         with self._lock:
-            meta = self._meta.setdefault(router, {})
+            meta = self._meta_for(router)
             meta["errors"] = int(meta.get("errors") or 0) + 1
             meta["last_error"] = str(message)[:300]
 
@@ -477,7 +470,7 @@ class TelemetryStore:
                 result[name] = params
         meta = self._meta.get(router) or {}
         result.updated_at = meta.get("last_ingest")
-        result.notifications = meta.get("notifications") or 0
+        result.notifications = int(meta.get("notifications") or 0)
         if not result.updated_at:
             seen = [s for _, s, _ in rows]
             result.updated_at = max(seen) if seen else None
@@ -489,23 +482,24 @@ class TelemetryStore:
     def age(self, router):
         meta = self._meta.get(router) or {}
         last = meta.get("last_ingest")
-        return None if not last else round(time.time() - last, 1)
-
-    def has_data(self, router):
-        return bool(self._live(router))
+        if not last:
+            return None
+        try:
+            return round(time.time() - float(last), 1)
+        except (TypeError, ValueError):
+            return None
 
     def status(self):
         with self._lock:
             out, now = {}, time.time()
             for router, bucket in self._routers.items():
                 expire = self.expire_after(router)
-                meta = dict(self._meta.get(router) or {})
+                meta = dict(self._meta_for(router))
                 meta["users"] = sum(1 for _, seen, _ in bucket.values()
                                     if (now - seen) <= expire)
                 meta["stored"] = len(bucket)
                 meta["age"] = self.age(router)
                 meta["expire_after"] = expire
-                meta["warmup_left"] = self.warmup_left(router)
                 out[router] = meta
             return out
 

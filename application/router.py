@@ -812,12 +812,19 @@ class RouterPool:
                 continue
             try:
                 part = router.read_clients(client_cls, ip6_network)
-                for client in part.values():
-                    client.router = router.name
-                    client.router_kind = getattr(router, "kind", "huawei")
-                    client.router_group = getattr(router, "group", "default")
-                    client.router_mode = getattr(router, "mode", "enforce")
-                    client.src = getattr(router, "kind", "huawei")
+                if not part:
+                    # gNMI warmup albo chwilowy pusty odczyt — zachowaj stary cache
+                    cached = self._last.get(router.name) or {}
+                    if cached:
+                        clients.update(cached)
+                    # nie nadpisuj self._last[router.name] pustym
+                    self.logger.display("2v",
+                                        "0 sesji [%s/%s/%s] -> zostawiam cache %d"
+                                        % (getattr(router, "group", "-"),
+                                           getattr(router, "mode", "-"),
+                                           getattr(router, "fetch_mode", "-"),
+                                           len(cached)), router.name)
+                    continue
                 self._last[router.name] = part
                 clients.update(part)
                 if part:

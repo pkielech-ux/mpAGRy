@@ -223,37 +223,35 @@ def _is_header(cells):
 
 
 def parse_sessions(text):
-    """Tabela 'show sessions ...' -> lista dictow (puste komorki zachowane)."""
-    rows, header = [], None
+    rows = []
+    header = None
     for raw in (text or "").splitlines():
         line = raw.rstrip()
-        if not line.strip() or SEPARATOR_RE.match(line):
-            continue
-        if PROMPT_RE.match(line.strip() + "\n") and "|" not in line:
-            continue
         if "|" not in line:
             continue
 
-        cells = _split_row(line)
-        if not cells:
+        # KLUCZOWE: nie filtruj pustych komorek — zachowaj pozycje kolumn.
+        # Klient bez IPv6 ma pusta komorke "ip6" i bez tego cala reszta
+        # (ip6_dp, band, state, ...) przesuwa sie o 1 pozycje.
+        cells = [c.strip() for c in line.split("|")]
+        # accel NIE dokleja wiodacych/kocowych "|" — ale na wszelki wypadek:
+        if len(cells) >= 2 and cells[0] == "" and cells[-1] == "":
+            cells = cells[1:-1]
+        elif cells and cells[0] == "":
+            cells = cells[1:]
+        elif cells and cells[-1] == "":
+            cells = cells[:-1]
+
+        if not cells or all(not c for c in cells):
             continue
 
-        if _is_header(cells):
-            header = [FIELD_ALIASES.get(c.lower(), c.lower()) for c in cells]
+        lowered = [c.lower() for c in cells]
+        if "ifname" in lowered and "username" in lowered:
+            header = [FIELD_ALIASES.get(c, c) for c in lowered]
             continue
 
-        if header:
-            if len(cells) == len(header):
-                rows.append(dict(zip(header, cells)))
-                continue
-            if len(cells) < len(header):
-                # uciety ogon (dlugi uptime / waski terminal): dopelnij pustymi
-                rows.append(dict(zip(header, cells + [""] * (len(header) - len(cells)))))
-                continue
-            # za duzo komorek: wartosc zawierala '|' - sklej ogon w ostatniej
-            head = cells[:len(header) - 1]
-            tail = "|".join(cells[len(header) - 1:])
-            rows.append(dict(zip(header, head + [tail])))
+        if header and len(cells) == len(header):
+            rows.append(dict(zip(header, cells)))
             continue
 
         parsed = _parse_positional(cells)

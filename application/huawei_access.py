@@ -626,108 +626,85 @@ class AccessCollector:
                              self.name, "huawei", self.raw_exclude)
 
 
-# ------------------------------------------------------------------ fasada
+# na gorze huawei_access.py dodaj import
+from time import time as _now
+
 def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
                        ip6_network=None):
-    """gNMI (telemetria) -> SSH interface -> SSH bulk. Ustawia last_source."""
+    """gNMI (telemetria) -> SSH interface -> SSH bulk.
+
+    Warmup: gdy gNMI jeszcze nie dostarczyl ani jednej probki (age=None),
+    przez `access_telemetry_warmup` sekund (domyslnie 900) NIE schodzimy na SSH
+    — inaczej rownolegly SSH + gNMI przeciaza router (brak promptu).
+    """
     app_config = getattr(router, "app_config", None) or {}
     cfg = pppoe_cfg if pppoe_cfg is not None else (app_config.get("pppoe") or {})
+
     router_cfg = ((app_config.get("router") or {}).get(router.name) or {})
-
     source = str(router_cfg.get("access_source")
-                 or cfg.get("access_source") or "auto").lower()
-    base_age = _as_float(router_cfg.get("access_telemetry_max_age")
-                         or cfg.get("access_telemetry_max_age"), 1800.0)
-    warmup = _as_float(cfg.get("access_source_warmup_seconds"), 900.0)
+                 or cfg.get("access_source") or "ssh").lower()
+    max_age = float(router_cfg.get("access_telemetry_max_age")
+                    or cfg.get("access_telemetry_max_age") or 1800)
+    warmup = float(router_cfg.get("access_telemetry_warmup")
+                   or cfg.get("access_telemetry_warmup") or 900)
 
-    def _log(level, text):
-        if getattr(router, "logger", None) is not None:
-            router.logger.display(level, text, router.name)
+    log = getattr(router, "logger", None)
 
-    def _set_source(value):
-        try:
-            router.last_source = value
-        except Exception:
-            pass
+    def info(level, text):
+        if log is not None:
+            log.display(level, text, router.name)
 
     if source in ("auto", "telemetry"):
-        store = None
         try:
             from .gnmi_dialin import STORE
             store = getattr(router, "telemetry_store", None) or STORE
+            age = store.age(router.name)
+            params = store.param_list(router.name)
+
+            if params and (age is None or age <= max_age):
+                clients = build_clients(params, client_cls, ip6_network,
+                                        router.name, "gnmi",
+                                        getattr(router, "raw_exclude", ()) or ())
+                if clients:
+                    age_s = "?" if age is None else "%.0fs" % age
+                    info("2v", "gNMI: %d sesji (wiek %s)" % (len(clients), age_s))
+                    return clients
+                info("e3", "gNMI: %d rekordow, 0 po normalizacji -> SSH"
+                     % len(params))
+            elif not params and age is None:
+                # warmup: nie schodzimy na SSH
+                started = getattr(router, "_access_started_at", None)
+                if started is None:
+                    started = _now()
+                    try:
+                        setattr(router, "_access_started_at", started)
+                    except Exception:
+                        pass
+                elapsed = _now() - started
+                if elapsed < warmup:
+                    left = int(warmup - elapsed)
+                    info("i", "[gNMI] warmup (%ds left) - czekam, bez SSH" % left)
+                    # pusta lista == "jeszcze nie gotowe" (uzyj starego cache)
+                    return {}
+                age_s = "?" if age is None else "%.0fs" % age
+                info("e3", "gNMI: brak danych po warmup (age=%s) -> SSH" % age_s)
+            else:
+                age_s = "?" if age is None else "%.0fs" % age
+                max_age_s = "%.0fs" % max_age
+                info("e3", "gNMI: stare dane (age=%s > %s) -> SSH"
+                     % (age_s, max_age_s))
         except Exception as exc:
-            _log("e2", "[gNMI] brak magazynu telemetrii (%s)" % exc)
-
-        if store is not None:
-            params = []
-            try:
-                params = store.param_list(router.name) or []
-            except Exception as exc:
-                _log("e2", "[gNMI] param_list: %s" % exc)
-
-            if not params:
-                left = 0.0
-                try:
-                    left = _as_float(store.warmup_left(router.name, warmup), 0.0)
-                except Exception:
-                    left = 0.0
-                if left > 0:
-                    _log("i", "[gNMI] warmup (%.0fs left) - czekam, bez SSH"
-                         % left)
-                    _set_source("gNMI-warmup")
-                    return {}
-                if source == "telemetry":
-                    _log("e1", "[gNMI] brak danych (access_source=telemetry)")
-                    _set_source("gNMI-empty")
-                    return {}
-
-            if params:
-                age, busy, limit = None, False, base_age
-                try:
-                    age = store.age(router.name)
-                except Exception:
-                    age = None
-                try:
-                    busy = bool(store.busy(router.name))
-                except Exception:
-                    busy = False
-                try:
-                    limit = _as_float(store.max_age(router.name, base_age),
-                                      base_age)
-                except Exception:
-                    limit = base_age
-
-                fresh = busy or age is None or _as_float(age, 0.0) <= limit
-                if fresh:
-                    clients = build_clients(
-                        params, client_cls, ip6_network, router.name, "gnmi",
-                        getattr(router, "raw_exclude", ()) or ())
-                    if clients:
-                        _log("2v", "[gNMI] %d sesji (wiek %ss, limit %.0fs%s)"
-                             % (len(clients),
-                                "?" if age is None else age, limit,
-                                ", poll trwa" if busy else ""))
-                        _set_source("gNMI")
-                        return clients
-                    _log("e3", "[gNMI] %d rekordow, 0 po normalizacji -> SSH"
-                         % len(params))
-                else:
-                    _log("e3", "[gNMI] dane starsze niz %.0fs (age=%ss) -> SSH"
-                         % (limit, age))
-
+            info("e2", "gNMI: %s -> SSH" % exc)
         if source == "telemetry":
-            _set_source("gNMI-empty")
             return {}
 
     mode = str(cfg.get("access_mode") or "interface").lower()
-    _set_source("SSH-%s" % mode)
-
     collector = AccessCollector(
         router, client_cls, ip6_network, mode=mode,
         logger=getattr(router, "logger", None),
         bulk_timeout=int(cfg.get("access_bulk_timeout") or 600),
-        iface_timeout=int(cfg.get("access_iface_timeout") or 240),
-        brief_timeout=int(cfg.get("access_brief_timeout") or 240),
+        iface_timeout=int(cfg.get("access_iface_timeout") or 180),
+        brief_timeout=int(cfg.get("access_brief_timeout") or 90),
         dump=int(cfg.get("access_dump") or 0),
         bulk_cmd=str(cfg.get("access_cmd_bulk") or DEFAULT_BULK_CMD),
         brief_cmd=str(cfg.get("access_cmd_brief") or DEFAULT_BRIEF_CMD),
@@ -736,7 +713,6 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
         raw_exclude=getattr(router, "raw_exclude", ()) or (),
     )
     return collector.collect()
-
 
 # ------------------------------------------------------------------ selftest
 SELFTEST_IFACE = """
