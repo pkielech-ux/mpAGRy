@@ -29,6 +29,7 @@ import sys
 import time
 
 from .client import ClientPPPoE
+from .netnorm import *
 from .logger import Logger
 
 IAC = 0xFF
