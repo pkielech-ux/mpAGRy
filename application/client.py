@@ -1,4 +1,4 @@
-"""Model sesji PPPoE: router (raw) + baza (db) + NAT + realtime.
+"""Model sesji PPPoE: router raw + baza danych + NAT + realtime.
 
 Konwencje:
   band   - "down/up" w kbps
@@ -6,9 +6,8 @@ Konwencje:
   RX     - download (NE8000: Down)
   TX     - upload (NE8000: Up)
 
-apply_deltas():
-  liczy rzeczywista predkosc z dwoch kolejnych odczytow licznikow.
-  Nie zmienia IPv4/IPv6/PD ani parametrow porownywanych przez watch.
+backfill_from_raw() uzupelnia klienta odczytanego z cache/API.
+apply_deltas() liczy rzeczywista predkosc z dwoch kolejnych probek.
 """
 from __future__ import annotations
 
@@ -73,9 +72,6 @@ _TIME_UNITS = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Formatowanie i parsowanie pomocnicze
-# ---------------------------------------------------------------------------
 def human_duration(seconds):
     if seconds is None:
         return None
@@ -90,7 +86,9 @@ def human_duration(seconds):
     sign = "-" if seconds < 0 else ""
 
     if days:
-        return "%s%dd %02d:%02d:%02d" % (sign, days, hours, minutes, secs)
+        return "%s%dd %02d:%02d:%02d" % (
+            sign, days, hours, minutes, secs
+        )
     return "%s%02d:%02d:%02d" % (sign, hours, minutes, secs)
 
 
@@ -153,7 +151,7 @@ def kbyte_per_min_to_kbps(value, kbyte_bytes=KILOBYTE_BYTES):
 
 
 def clean_value(value):
-    """Usuwa suffix '(Radius)' / '(Radius,Released)' i puste znaczniki."""
+    """Usuwa suffix '(Radius)' / '(Radius,Released)' i puste wartosci."""
     if value is None:
         return None
     text = SUFFIX_RE.sub("", str(value)).strip()
@@ -161,7 +159,7 @@ def clean_value(value):
 
 
 def clean_ip4(value):
-    """Zwraca sam adres IPv4 bez maski/suffixow albo None."""
+    """Zwraca adres IPv4 bez maski/suffixow albo None."""
     value = clean_value(value)
     if not value:
         return None
@@ -187,9 +185,9 @@ def norm_prefix(value):
         return None
 
     try:
-        return str(ipaddress.ip_network(text, strict=False)
-                   if "/" in text else ipaddress.ip_network(text + "/64",
-                                                            strict=False))
+        if "/" not in text:
+            text += "/64"
+        return str(ipaddress.ip_network(text, strict=False))
     except ValueError:
         return None
 
@@ -210,7 +208,7 @@ def iface_vlan(value):
 
 
 def parse_bytes_value(value):
-    """Wartosc licznika -> bajty (int). Obsluguje B/KiB/MiB/GiB/TiB/PiB."""
+    """Licznik -> bajty (int). Obsluguje B/KiB/MiB/GiB/TiB/PiB."""
     if value is None:
         return 0
     if isinstance(value, bool):
@@ -218,14 +216,15 @@ def parse_bytes_value(value):
     if isinstance(value, (int, float)):
         return int(value)
     if isinstance(value, dict):
-        high = value.get("high", value.get("High"))
-        if high is not None:
-            try:
-                return (int(high) << 32) + int(value.get("low")
-                                               or value.get("Low") or 0)
-            except (TypeError, ValueError):
-                return 0
-        for key in ("value", "bytes", "count"):
+        for high in ("high", "High", "hi"):
+            if high in value:
+                try:
+                    return (int(value[high]) << 32) + int(
+                        value.get("low") or value.get("Low") or 0
+                    )
+                except (TypeError, ValueError):
+                    return 0
+        for key in ("value", "bytes", "packets", "count"):
             if key in value:
                 return parse_bytes_value(value[key])
         return 0
@@ -332,8 +331,9 @@ def _pick(params, names):
             return value
     return None
 
+
 def _hms_to_seconds(value):
-    """'01:02:03' lub '12:34:56' -> sekundy; None przy błędzie/braku."""
+    """'01:02:03' lub '12:34:56' -> sekundy; None przy bledzie/braku."""
     if value is None:
         return None
     try:
@@ -344,9 +344,7 @@ def _hms_to_seconds(value):
         return None
     return hours * 3600 + minutes * 60 + seconds
 
-# ---------------------------------------------------------------------------
-# Model
-# ---------------------------------------------------------------------------
+
 @dataclass
 class ClientPPPoE:
     id: object = None
@@ -510,16 +508,7 @@ class ClientPPPoE:
         return "-"
 
     def apply_deltas(self, previous, elapsed_seconds):
-        """Liczy total download/upload [kbps] z delt licznikow.
-
-        previous:
-          [rx_bytes, tx_bytes]
-          {'rx_bytes': ..., 'tx_bytes': ...}
-        elapsed_seconds: czas miedzy probkami [s].
-
-        Nie rusza rates per family - nie da sie wiarygodnie rozdzielic
-        ruchu IPv4 od IPv6 wylacznie po dwoch sumarycznych licznikach.
-        """
+        """Liczy total download/upload [kbps] z delt licznikow."""
         try:
             elapsed = float(elapsed_seconds)
         except (TypeError, ValueError):
@@ -543,7 +532,6 @@ class ClientPPPoE:
         else:
             return self
 
-        # Reset licznika / nowa sesja nie moze generowac ujemnego ruchu.
         rx_delta = max(0, rx_now - rx_old)
         tx_delta = max(0, tx_now - tx_old)
 
@@ -622,31 +610,13 @@ class ClientPPPoE:
             datetime.now() - timedelta(seconds=int(self.uptime))
         ).strftime("%Y-%m-%d %H:%M:%S")
 
-    # ------------------------------------------------------------- NAT/raw
-    def nat_active(self):
-        active = [item for item in self.nat444 if item.get("active")]
-        if not active:
-            return None
-        item = active[0]
-        return "%s:%s-%s" % (
-            item.get("public_ip"),
-            item.get("port_start"),
-            item.get("port_end"),
-        )
-
     # ------------------------------------------------------------- raw/cache
     def backfill_from_raw(self):
-        """Uzupełnia brakujące pola klienta na podstawie self.raw.
-
-        self.raw zawiera pełny rekord 'display access-user ... verbose'
-        (albo znormalizowaną telemetrię gNMI). Celem jest odbudowanie
-        informacji diagnostycznych, NIE wymuszanie zmian w compare().
-        """
+        """Uzupelnia klienta zachowanego w cache na podstawie self.raw."""
         params = self.raw or {}
         if not isinstance(params, dict):
             return self
 
-        # Tożsamość i adresacja.
         self.session_id = (
             self.session_id
             or extract_session_id(params)
@@ -668,14 +638,13 @@ class ClientPPPoE:
         ).lower()
 
         if not self.pppoe_ip6:
-            prefix = clean_value(params.get("User IPv6 NDRA Prefix"))
-            if prefix:
-                self.pppoe_ip6 = norm_prefix(prefix)
-
+            self.pppoe_ip6 = norm_prefix(
+                params.get("User IPv6 NDRA Prefix")
+            )
         if not self.pppoe_ip6_dp:
-            prefix = clean_value(params.get("User IPv6 PD Prefix"))
-            if prefix:
-                self.pppoe_ip6_dp = norm_prefix(prefix)
+            self.pppoe_ip6_dp = norm_prefix(
+                params.get("User IPv6 PD Prefix")
+            )
 
         if not self.mac:
             mac = (
@@ -693,14 +662,12 @@ class ClientPPPoE:
             if group:
                 self.user_group = group
 
-        # Prędkość konfigurowana.
         if not self.band:
             down = first_int(params.get("Outbound cir"))
             up = first_int(params.get("Inbound cir"))
             if down is not None and up is not None:
                 self.band = "%s/%s" % (down, up)
 
-        # RX = download (Down); TX = upload (Up).
         if not self.rx_bytes:
             self.rx_bytes = (
                 parse_bytes_value(params.get("Down bytes number(high,low)"))
@@ -746,26 +713,26 @@ class ClientPPPoE:
         if self.started is None:
             self.started = self.band != "64/64"
 
-        # apply_huawei_params dodaje User-Group, limity i realtime.
         try:
             self.apply_huawei_params(params)
         except Exception:
             pass
 
-        # Telemetria może nie zawierać pełnych nazw liczników.
-        for key, value in params.items():
-            match = REALTIME_RE.match(str(key).strip())
-            if match and key not in self.rates:
-                kbps = kbyte_per_min_to_kbps(value)
-                if kbps is not None:
-                    family = match.group(1).lower()
-                    direction = match.group(2).lower()
-                    self.rates["%s_%s" % (family, direction)] = kbps
-
         if self.collected_at is None:
             self.collected_at = params.get("_collected_at")
-
         return self
+
+    # ------------------------------------------------------------- NAT/raw
+    def nat_active(self):
+        active = [item for item in self.nat444 if item.get("active")]
+        if not active:
+            return None
+        item = active[0]
+        return "%s:%s-%s" % (
+            item.get("public_ip"),
+            item.get("port_start"),
+            item.get("port_end"),
+        )
 
     def raw_rows(self):
         return [
