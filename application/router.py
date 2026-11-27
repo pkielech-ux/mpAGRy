@@ -17,6 +17,8 @@ import socket
 import threading
 import time
 
+from .huawei_access import parse_interface_brief_up
+
 import paramiko
 
 from .accel import AccelRouter
@@ -725,21 +727,37 @@ class Router:
             "CID",
         )
 
-    def _fetch_interfaces_chunked(self):
-        cids, ifaces = self._collect_cids_list()
+    def _fetch_interfaces_chunked(self) -> AccessUsers:
+        raw = self.send_command(
+            getattr(
+                self,
+                "iface_list_cmd",
+                "display interface brief Virtual-Ethernet",
+            ),
+            timeout=getattr(self, "brief_timeout", self.command_timeout),
+        )
+
+        ifaces = parse_interface_brief_up(raw)
+        self.logger.display(
+            "2v",
+            "interface brief: %d aktywnych VE (index /2)" % len(ifaces),
+            self.name,
+        )
 
         if not ifaces:
-            self.logger.display("e3", "brak interfejsow -> bulk", self.name)
-            raw = self.send_command(
-                "display access-user user-type pppoe verbose nop"
+            self.logger.display(
+                "e3",
+                "brak aktywnych VE /2 -> CID (bez bulk verbose)",
+                self.name,
             )
-            return parse_access_users(raw)
+            return self._fetch_cids_chunked()
 
         commands = [
             "display access-user interface %s verbose nop" % iface
-            for iface in ifaces
+            for iface in dict.fromkeys(ifaces)
         ]
-        return self._run_queue_workers(commands, "IFACE")
+        return self._run_queue_workers(commands, total_label="IFACE")
+
 
     def display_access_users(self, username=None):
         source = str(

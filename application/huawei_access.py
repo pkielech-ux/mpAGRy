@@ -79,6 +79,33 @@ _IFACE_FULL = {
 }
 
 
+DEFAULT_IFACE_LIST_CMD = "display interface brief Virtual-Ethernet"
+IFACE_BRIEF_RE = re.compile(r"^Virtual-Ethernet\d+/\d+/2\.\d+$", re.I)
+
+
+def parse_interface_brief_up(raw):
+    """Zwraca tylko aktywne interfejsy Virtual-Ethernet z indexem /2.
+
+    Akceptowane sa wylacznie wiersze PHY=up oraz Protocol=up.
+    Nie pobieramy tutaj zadnych danych klientow PPPoE.
+    """
+    interfaces = set()
+
+    for line in (raw or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) < 3:
+            continue
+
+        name, phy, protocol = parts[0], parts[1].lower(), parts[2].lower()
+        if not IFACE_BRIEF_RE.fullmatch(name):
+            continue
+        if phy != "up" or protocol != "up":
+            continue
+
+        interfaces.add(normalize_interface(name))
+
+    return sorted(interfaces, key=_iface_sort_key)
+
 def _usable_ipv4(value):
     """Czy adres nadaje sie na klucz sesji (placeholdery odrzucane)."""
     if value is None:
@@ -489,6 +516,7 @@ class AccessCollector:
                  iface_cmd=DEFAULT_IFACE_CMD, cid_cmd=DEFAULT_CID_CMD,
                  raw_exclude=()):
         self.router = router
+        iface_list_cmd = DEFAULT_IFACE_LIST_CMD,
         self.name = getattr(router, "name", "huawei")
         self.client_cls = client_cls
         self.ip6_network = ip6_network or _default_ip6_network
@@ -528,21 +556,27 @@ class AccessCollector:
 
     def collect(self):
         started = time.time()
+
         if self.mode == "bulk":
             clients = self.collect_bulk()
             self._summary(clients, started, "bulk")
             return clients
+
         if self.mode == "cid":
             clients = self.collect_cid()
             self._summary(clients, started, "cid")
             return clients
 
         clients = self.collect_interfaces()
+
         if not clients:
-            self.log("e1", "[SSH-interface] 0 sesji -> fallback bulk")
-            clients = self.collect_bulk()
-            self._summary(clients, started, "interface->bulk")
+            # Nie wykonujemy gigantycznego 'verbose nop' jako fallbacku.
+            # CID jest tylko awaryjna sciezka, gdy nie ma listy VE albo sesji.
+            self.log("e3", "interface: 0 sesji -> CID (bez bulk verbose)")
+            clients = self.collect_cid()
+            self._summary(clients, started, "interface->cid")
             return clients
+
         self._summary(clients, started, "interface")
         return clients
 
@@ -562,71 +596,117 @@ class AccessCollector:
                              self.name, "huawei", self.raw_exclude)
 
     def collect_cid(self):
-        raw = self._send("display access-user", self.brief_timeout)
-        ids = parse_cid_table(raw)
-        self.log("1v", "[SSH-cid] %d aktywnych ID" % len(ids))
-        sessions, started = [], time.time()
+        """Fallback CID: najpierw krotki brief, potem ewentualnie summary."""
+        ids = []
+
+        try:
+            raw = self._send(self.brief_cmd, self.brief_timeout)
+            records = parse_brief_users(raw)
+            ids = sorted({
+                int(record["cid"])
+                for record in records
+                if record.get("cid") is not None
+            })
+        except Exception as exc:
+            self.log("e3", "brief CID: %s -> summary" % exc)
+
+        if not ids:
+            raw = self._send("display access-user", self.brief_timeout)
+            ids = parse_cid_table(raw)
+
+        self.log("1v", "CID: %d aktywnych ID" % len(ids))
+
+        sessions = []
+        started = time.time()
 
         for index, cid in enumerate(ids, 1):
             try:
-                out = self._send(self.cid_cmd.format(cid=cid), self.iface_timeout)
+                out = self._send(
+                    self.cid_cmd.format(cid=cid),
+                    self.iface_timeout,
+                )
             except Exception as exc:
-                self.log("err", "[SSH-cid] CID %s: %s" % (cid, exc))
+                self.log("err", "CID %s: %s" % (cid, exc))
                 continue
+
             sessions.extend(parse_access_users(out))
+
             if index % 500 == 0:
                 rate = index / max(0.001, time.time() - started)
-                self.log("i", "[SSH-cid] %d/%d (%.0f%%) | %.1f cmd/s"
-                         % (index, len(ids), index * 100.0 / len(ids), rate))
+                self.log(
+                    "i",
+                    "CID: %d/%d (%.0f%%) | %.1f cmd/s"
+                    % (index, len(ids), index * 100.0 / len(ids), rate),
+                )
 
-        return build_clients(sessions, self.client_cls, self.ip6_network,
-                             self.name, "huawei", self.raw_exclude)
+        return build_clients(
+            sessions,
+            self.client_cls,
+            self.ip6_network,
+            self.name,
+            "huawei",
+            self.raw_exclude,
+        )
 
     def collect_interfaces(self):
-        raw = self._send(self.brief_cmd, self.brief_timeout)
-        records = parse_brief_users(raw)
-        ifaces = interfaces_from_brief(records, raw)
-        self.log("1v", "[SSH-brief] %d rekordow, %d unikalnych interfejsow"
-                 % (len(records), len(ifaces)))
+        """Odczyt sesji per aktywny interfejs, bez pelnego bulk verbose.
+
+        1) tylko 'display interface brief Virtual-Ethernet',
+        2) filtr up/up + index /2,
+        3) 'display access-user interface <IF> verbose nop' per interfejs.
+        """
+        raw = self._send(self.iface_list_cmd, self.brief_timeout)
+        ifaces = parse_interface_brief_up(raw)
+
+        self.log("1v", "interface brief: %d aktywnych VE (index /2)"
+                 % len(ifaces))
 
         if not ifaces:
-            self.log("e1", "[SSH-brief] brak interfejsow (raw %d B):\n%s"
-                     % (len(raw or ""), _sample(raw, self.dump or 40)))
-            return {}
+            self.log("e3", "brak aktywnych interfejsow VE /2 -> CID, bez bulk verbose")
+            return self.collect_cid()
 
         if self.max_ifaces:
             ifaces = ifaces[: self.max_ifaces]
-            self.log("i", "[SSH-iface] limit interfejsow: %d" % len(ifaces))
+            self.log("i", "limit interfejsow: %d" % len(ifaces))
 
-        sessions, started = [], time.time()
+        sessions = []
+        started = time.time()
+        total = len(ifaces)
+
         for index, iface in enumerate(ifaces, 1):
             command = self.iface_cmd.format(iface=iface)
             try:
                 out = self._send(command, self.iface_timeout)
             except Exception as exc:
-                self.log("err", "[SSH-iface] %s: %s" % (iface, exc))
+                self.log("err", "%s: %s" % (iface, exc))
                 continue
 
             part = parse_access_users(out)
             if not part:
-                self.log("e3", "[SSH-iface] %s: 0 sesji (raw %d B)"
+                self.log("e3", "%s: 0 sesji (raw %d B)"
                          % (iface, len(out or "")))
                 if self.dump:
-                    self.log("e1", "[SSH-iface] RAW %s:\n%s"
+                    self.log("e1", "RAW %s:\n%s"
                              % (iface, _sample(out, self.dump)))
             else:
-                self.log("2v", "[SSH-iface] %d/%d %s: %d sesji"
-                         % (index, len(ifaces), iface, len(part)))
+                self.log("2v", "iface %d/%d %s: %d sesji"
+                         % (index, total, iface, len(part)))
+
             sessions.extend(part)
 
-        rate = len(ifaces) / max(0.001, time.time() - started)
-        self.log("1v", "[SSH-iface] %d/%d | sesji=%d | %.1f iface/s"
-                 % (len(ifaces), len(ifaces), len(sessions), rate))
-        return build_clients(sessions, self.client_cls, self.ip6_network,
-                             self.name, "huawei", self.raw_exclude)
+        rate = total / max(0.001, time.time() - started)
+        self.log("1v", "IFACE: %d/%d (100%%) | sesji=%d | %.1f iface/s"
+                 % (total, total, len(sessions), rate))
 
+        return build_clients(
+            sessions,
+            self.client_cls,
+            self.ip6_network,
+            self.name,
+            "huawei",
+            self.raw_exclude,
+        )
 
-# na gorze huawei_access.py dodaj import
 from time import time as _now
 
 def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
@@ -699,6 +779,12 @@ def collect_for_router(router, pppoe_cfg=None, client_cls=ClientPPPoE,
             return {}
 
     mode = str(cfg.get("access_mode") or "interface").lower()
+
+    iface_list_cmd=str(
+            cfg.get("access_iface_list_cmd")
+            or DEFAULT_IFACE_LIST_CMD
+        ),
+
     collector = AccessCollector(
         router, client_cls, ip6_network, mode=mode,
         logger=getattr(router, "logger", None),
