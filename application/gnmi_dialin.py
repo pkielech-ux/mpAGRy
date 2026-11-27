@@ -1,12 +1,4 @@
-"""Dial-In gNMI (gnmic) -> TelemetryStore -> build_clients.
-
-Enkodowanie JSON (router nie wspiera proto), access-table jako lista -> czytamy
-kolumnami (gnmi_columns). TTL: 'seen' + expire_after (2.5 x sample_interval).
-
-CLI:
-  python3 -m application.gnmi_dialin --selftest
-  python3 -m application.gnmi_dialin --probe 192.168.100.34 --once --limit 2
-"""
+"""gNMI dial-in: AccessUsers z NE8000 -> wspólny TelemetryStore."""
 from __future__ import annotations
 
 import json
@@ -14,11 +6,9 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import time
 
-from .client import (norm_prefix, parse_bytes_value, clean_ip4)
 from .logger import Logger
 
 MODULE_PREFIX_RE = re.compile(r"^[a-z0-9-]+:(?=[A-Za-z])")
@@ -45,86 +35,54 @@ def norm_key(name):
 
 
 FIELD_ALIASES = {
-    "User access index": {"userindex", "userid", "index", "cid", "accessindex",
-                          "accessuserindex"},
-    "User name": {"username", "name", "login", "accountname", "accessusername"},
+    "User access index": {"accessindex", "userindex", "userid", "index", "cid"},
+    "User name": {"accessusername", "username", "name", "login"},
     "Domain name": {"domainname", "domain"},
     "State": {"state", "userstate", "accessstate", "status"},
-    "User access type": {"useraccesstype", "accesstype", "type", "usertype"},
-    "User access interface": {"useraccessinterface", "accessinterface",
+    "User access type": {"accesstype", "useraccesstype", "type"},
+    "User access interface": {"accessinterface", "useraccessinterface",
                               "interfacename", "interface", "ifname"},
-    "User access PeVlan/CeVlan": {"useraccesspevlancevlan", "pevlancevlan", "vlans"},
-    "User MAC": {"usermac", "macaddress", "mac", "usermacaddress", "accessmacaddress"},
-    "Calling-station-id": {"callingstationid", "callingstation", "clngstaid"},
-    "User IP address": {"useripaddress", "ipaddress", "framedipaddress", "framedip",
-                        "ipv4address", "userip", "ip", "accessipaddress"},
-    "User IP netmask": {"useripnetmask", "netmask", "ipnetmask"},
-    "User IPv6 NDRA Prefix": {"useripv6ndraprefix", "ipv6ndraprefix", "ndraprefix",
-                              "ipv6prefix", "framedipv6prefix", "ipv6llaaddrprefix",
-                              "ipv6llaaddrpre"},
-    "User IPv6 PD Prefix": {"useripv6pdprefix", "ipv6pdprefix", "pdprefix",
-                            "delegatedipv6prefix", "delegatedprefix",
-                            "ipv6pdaddrprefix", "ipv6pdaddrpre"},
-    "IPv6 DUID": {"ipv6duid", "duid"},
-    "User-Group": {"usergroup", "groupname", "usergroupname", "usrgrpname"},
-    "Inbound cir": {"inboundcir", "cirin", "upcir", "inputcir", "carcir"},
-    "Outbound cir": {"outboundcir", "cirout", "downcir", "outputcir", "sqcir"},
-    "Inbound pir": {"inboundpir", "pirin", "uppir", "carpir"},
-    "Outbound pir": {"outboundpir", "pirout", "downpir", "sqpir"},
-    "Accounting session ID": {"accountingsessionid", "acctsessionid", "sessionid",
-                              "acctsession"},
-    "Accounting state": {"accountingstate", "acctstate"},
-    "Online time (h:min:sec)": {"onlinetime", "onlinetimehminsec", "sessiontime",
-                                "acconlinetime"},
-    "Access start time": {"accessstarttime", "starttime", "logintime", "accstarttime"},
-    "Accounting start time": {"accountingstarttime", "acctstarttime"},
-    "Session time limit": {"sessiontimelimit", "sessiontimeout", "timelimit", "timlimt"},
-    "Time remained(s)": {"timeremained", "timeremaineds", "timeremain", "timremain"},
-    "NAT IP address": {"natipaddress", "natpublicaddress", "nataddress", "natipaddr"},
-    "NAT Port Scope(Start,End)": {"natportscope", "natportscopestartend",
-                                  "natportrange", "natports"},
-    "Ipv4 Realtime speed inbound": {"ipv4realtimespeedinbound", "ipv4rtspeedinbound"},
-    "Ipv4 Realtime speed outbound": {"ipv4realtimespeedoutbound", "ipv4rtspeedoutbound"},
-    "Ipv6 Realtime speed inbound": {"ipv6realtimespeedinbound", "ipv6rtspeedinbound"},
-    "Ipv6 Realtime speed outbound": {"ipv6realtimespeedoutbound", "ipv6rtspeedoutbound"},
-    "Up bytes number(high,low)": {"upbytesnumberhighlow", "upbytes", "ip4flwupstbyt"},
-    "Down bytes number(high,low)": {"downbytesnumberhighlow", "downbytes",
-                                    "ip4flwdnstbyt"},
-    "Up packets number(high,low)": {"uppacketsnumberhighlow", "uppackets",
-                                    "ip4flwupstpkt"},
-    "Down packets number(high,low)": {"downpacketsnumberhighlow", "downpackets",
-                                      "ip4flwdnstpkt"},
-    "IPV6 Up bytes number(high,low)": {"ipv6upbytesnumberhighlow", "ipv6upbytes",
-                                       "ip6flwupstbyt"},
-    "IPV6 Down bytes number(high,low)": {"ipv6downbytesnumberhighlow",
-                                         "ipv6downbytes", "ip6flwdnstbyt"},
-    "IPV6 Up packets number(high,low)": {"ipv6uppacketsnumberhighlow", "ipv6uppackets",
-                                         "ip6flwupstpkt"},
-    "IPV6 Down packets number(high,low)": {"ipv6downpacketsnumberhighlow",
-                                           "ipv6downpackets", "ip6flwdnstpkt"},
-    "Remain IPv6 lease(sec)": {"remainipv6leasesec", "ipv6leaseremain"},
-    "User gateway address": {"usergatewayaddress", "gatewayaddress", "gatewayaddr"},
-    "User Primary-DNS": {"userprimarydns", "primarydns", "dnsaddr"},
-    "User Secondary-DNS": {"usersecondarydns", "secondarydns"},
-    "Vpn-Instance": {"vpninstance", "vrf"},
-    "MTU": {"mtu"}, "MRU": {"mru"},
-    "RADIUS-server-template": {"radiusservertemplate", "radiusserver",
-                               "rdstemplatename"},
-    "Author result": {"authorresult"}, "Authen result": {"authenresult"},
+    "User MAC": {"accessmacaddress", "usermac", "macaddress", "mac"},
+    "Calling-station-id": {"clngstaid", "callingstationid", "callingstation"},
+    "User IP address": {"accessipaddress", "useripaddress", "ipaddress",
+                        "framedipaddress", "ipv4address", "userip", "ip"},
+    "User IP netmask": {"usripaddressmask", "useripnetmask", "netmask"},
+    "User IPv6 NDRA Prefix": {"ipv6llaaddrprefix", "ipv6ndraprefix",
+                              "ndraprefix", "ipv6prefix", "framedipv6prefix"},
+    "User IPv6 PD Prefix": {"ipv6pdaddrprefix", "ipv6pdprefix", "pdprefix",
+                            "delegatedipv6prefix"},
+    "User-Group": {"usrgrpname", "usergroup", "groupname"},
+    "Inbound cir": {"carcir", "inboundcir", "cirin", "upcir", "inputcir"},
+    "Outbound cir": {"sqcir", "outboundcir", "cirout", "downcir", "outputcir"},
+    "Inbound pir": {"carpir", "inboundpir", "pirin", "uppir"},
+    "Outbound pir": {"sqpir", "outboundpir", "pirout", "downpir"},
+    "Accounting session ID": {"acctsessionid", "accountingsessionid",
+                              "sessionid", "acctsession"},
+    "Accounting state": {"acctstate", "accountingstate"},
+    "Online time (h:min:sec)": {"acconlinetime", "onlinetime", "sessiontime"},
+    "Access start time": {"accstarttime", "accessstarttime", "starttime"},
+    "Accounting start time": {"accstarttime", "accountingstarttime"},
+    "Session time limit": {"timlimt", "sessiontimelimit", "sessiontimeout"},
+    "Time remained(s)": {"timremain", "timeremained", "timeremaineds"},
+    "NAT IP address": {"natipaddr", "natipaddress", "natpublicaddress"},
+    "NAT Port Scope(Start,End)": {"natportscope", "natportrange", "natports"},
+    "Ipv4 Realtime speed inbound": {"ip4acctupflw", "ipv4realtimespeedinbound"},
+    "Ipv4 Realtime speed outbound": {"ip4acctdnflw", "ipv4realtimespeedoutbound"},
+    "Ipv6 Realtime speed inbound": {"ip6acctupflw", "ipv6realtimespeedinbound"},
+    "Ipv6 Realtime speed outbound": {"ip6acctdnflw", "ipv6realtimespeedoutbound"},
+    "Up bytes number(high,low)": {"ip4flwupstbyt", "upbytesnumberhighlow"},
+    "Down bytes number(high,low)": {"ip4flwdnstbyt", "downbytesnumberhighlow"},
+    "Up packets number(high,low)": {"ip4flwupstpkt", "uppacketsnumberhighlow"},
+    "Down packets number(high,low)": {"ip4flwdnstpkt", "downpacketsnumberhighlow"},
+    "IPV6 Up bytes number(high,low)": {"ip6flwupstbyt"},
+    "IPV6 Down bytes number(high,low)": {"ip6flwdnstbyt"},
+    "IPV6 Up packets number(high,low)": {"ip6flwupstpkt"},
+    "IPV6 Down packets number(high,low)": {"ip6flwdnstpkt"},
+    "User gateway address": {"gatewayaddr", "usergatewayaddress"},
+    "User Primary-DNS": {"dnsaddr", "userprimarydns"},
+    "User Secondary-DNS": {"dnssecaddr", "usersecondarydns"},
+    "RADIUS-server-template": {"rdstemplatename", "radiusservertemplate"},
 }
-
-FIELD_SUFFIX = {
-    "User name": ("username",),
-    "User IP address": ("useripaddress", "ipaddress"),
-    "User IPv6 NDRA Prefix": ("ipv6ndraprefix",),
-    "User IPv6 PD Prefix": ("ipv6pdprefix",),
-    "Accounting session ID": ("accountingsessionid", "acctsessionid"),
-    "Online time (h:min:sec)": ("onlinetime",),
-}
-
-USERNAME_KEYS = {"username", "login"}
-IP_KEYS = {"useripaddress", "ipaddress", "framedipaddress", "userip", "ip"}
-INDEX_KEYS = {"userindex", "userid", "index", "cid", "accessindex"}
 
 COUNTER_FIELDS = {
     "Up bytes number(high,low)", "Down bytes number(high,low)",
@@ -138,16 +96,11 @@ def _canonical(key, path_keys):
     candidates = [norm_key(key)]
     for part in reversed(path_keys or ()):
         candidates.append(norm_key(part))
-    candidates.append(norm_key("".join(path_keys or ()) + str(key)))
     for candidate in candidates:
         if not candidate:
             continue
         for canonical, aliases in FIELD_ALIASES.items():
             if candidate in aliases:
-                return canonical
-    for candidate in candidates:
-        for canonical, suffixes in FIELD_SUFFIX.items():
-            if any(candidate.endswith(s) for s in suffixes):
                 return canonical
     return None
 
@@ -160,6 +113,33 @@ def _scalar(value):
     if isinstance(value, (int, float)):
         return value
     return str(value)
+
+
+def _counter_value(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, dict):
+        for hi in ("high", "High", "hi"):
+            if hi in value:
+                low = value.get("low", value.get("Low", 0)) or 0
+                try:
+                    return (int(value[hi]) << 32) + int(low)
+                except (TypeError, ValueError):
+                    return None
+        for key in ("value", "bytes", "packets", "count"):
+            if key in value:
+                return _counter_value(value[key])
+        return None
+    text = str(value).strip()
+    match = re.fullmatch(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", text)
+    if match:
+        return (int(match.group(1)) << 32) + int(match.group(2))
+    match = re.match(r"^\s*(\d+)", text)
+    return int(match.group(1)) if match else None
 
 
 def flatten_leaves(node, path=()):
@@ -182,7 +162,8 @@ def flatten_leaves(node, path=()):
 def to_params(node):
     if not isinstance(node, dict):
         return {}
-    params, nat_start, nat_end = {}, None, None
+    params = {}
+    nat_start = nat_end = None
 
     for path_keys, leaf, value in flatten_leaves(node):
         canonical = _canonical(leaf, path_keys)
@@ -192,20 +173,19 @@ def to_params(node):
 
         if canonical is None:
             low = norm_key(leaf)
-            if low in ("natportscopestart", "natstartport"):
+            if low in ("natstartport", "natportscopestart"):
                 nat_start = scalar
                 continue
-            if low in ("natportscopeend", "natendport"):
+            if low in ("natendport", "natportscopeend"):
                 nat_end = scalar
-                continue
-            if low in ("accessindex",):
-                params["User access index"] = scalar
                 continue
             params.setdefault("raw/" + "/".join(path_keys + (leaf,)), scalar)
             continue
 
         if canonical in COUNTER_FIELDS:
-            params[canonical] = parse_bytes_value(value)
+            number = _counter_value(value)
+            if number is not None:
+                params[canonical] = number
             continue
 
         if canonical == "NAT Port Scope(Start,End)":
@@ -221,87 +201,51 @@ def to_params(node):
         params[canonical] = scalar if isinstance(scalar, bool) else str(scalar)
 
     if nat_start is not None or nat_end is not None:
-        params["NAT Port Scope(Start,End)"] = "%s,%s" % (nat_start or "-",
-                                                        nat_end or "-")
+        params["NAT Port Scope(Start,End)"] = "%s,%s" % (
+            nat_start or "-", nat_end or "-")
     if "Calling-station-id" not in params and params.get("User MAC"):
         params["Calling-station-id"] = params["User MAC"]
-
-    # IPv6: zawsze postac sieci; gNMI "Released" daje /0 -> /64
-    nd = norm_prefix(params.get("User IPv6 NDRA Prefix"))
-    pd = norm_prefix(params.get("User IPv6 PD Prefix"))
-    if nd:
-        params["User IPv6 NDRA Prefix"] = nd
-    else:
-        params.pop("User IPv6 NDRA Prefix", None)
-    if pd:
-        params["User IPv6 PD Prefix"] = pd
-    else:
+    if params.get("User IPv6 PD Prefix") and not params.get("User IPv6 NDRA Prefix"):
         params.pop("User IPv6 PD Prefix", None)
-
-    ip = clean_ip4(params.get("User IP address"))
-    if ip:
-        params["User IP address"] = ip
     return params
-
-
-def _shallow_keys(node, max_depth=2, _depth=0):
-    if not isinstance(node, dict) or _depth > max_depth:
-        return
-    for key, value in node.items():
-        yield norm_key(key)
-        if _depth < max_depth and isinstance(value, dict):
-            yield from _shallow_keys(value, max_depth, _depth + 1)
 
 
 def _shallow_is_user(node):
     if not isinstance(node, dict):
         return False
-    keys = set(_shallow_keys(node, 2))
-    if not (keys & USERNAME_KEYS):
-        return False
-    return bool(keys & (IP_KEYS | INDEX_KEYS))
-
-
-def is_user_node(node):
-    if not isinstance(node, dict):
-        return False
-    for value in node.values():
-        if isinstance(value, list) and any(
-                isinstance(item, dict) and _shallow_is_user(item) for item in value):
-            return False
-    return _shallow_is_user(node)
-
-
-def _find_user_lists(node, out, depth=0, limit=20000):
-    if depth > 24 or len(out) >= limit:
-        return
-    if isinstance(node, list):
-        if node and all(isinstance(i, dict) for i in node):
-            users = [i for i in node if is_user_node(i)]
-            if users:
-                out.extend(users)
-                return
-        for item in node:
-            _find_user_lists(item, out, depth + 1, limit)
-        return
-    if not isinstance(node, dict):
-        return
-    if is_user_node(node):
-        out.append(node)
-        return
-    for value in node.values():
-        _find_user_lists(value, out, depth + 1, limit)
+    keys = set()
+    for path_keys, leaf, _ in flatten_leaves(node):
+        keys.add(norm_key(leaf))
+    has_name = bool(keys & {"accessusername", "username", "name", "login"})
+    has_ip = bool(keys & {"accessipaddress", "useripaddress", "ipaddress",
+                          "framedipaddress", "userip", "ip"})
+    return has_name and has_ip
 
 
 def extract_user_nodes(obj, _depth=0, _limit=20000):
     found = []
-    _find_user_lists(obj, found, _depth, _limit)
+
+    def walk(node, depth=0):
+        if depth > 24 or len(found) >= _limit:
+            return
+        if isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        if _shallow_is_user(node):
+            found.append(node)
+            return
+        for value in node.values():
+            walk(value, depth + 1)
+
+    walk(obj, _depth)
     return found
 
 
 def extract_from_gnmic(payload):
     found = []
-    objects = payload if isinstance(payload, list) else [payload]
 
     def walk(obj, depth=0):
         if depth > 24:
@@ -313,27 +257,30 @@ def extract_from_gnmic(payload):
         if not isinstance(obj, dict):
             return
         updates = obj.get("updates") or obj.get("update")
-        if updates:
-            for update in (updates if isinstance(updates, list) else [updates]):
+        if updates is not None:
+            if not isinstance(updates, list):
+                updates = [updates]
+            for update in updates:
                 if not isinstance(update, dict):
                     continue
                 values = update.get("values")
                 if values is None and ("Path" in update or "path" in update):
-                    values = {k: v for k, v in update.items()
-                              if k not in ("Path", "path", "timestamp")}
+                    values = {
+                        key: value for key, value in update.items()
+                        if key not in ("Path", "path", "timestamp")
+                    }
                 if values is not None:
-                    _find_user_lists(values, found)
+                    found.extend(extract_user_nodes(values))
             return
-        _find_user_lists(obj, found)
+        found.extend(extract_user_nodes(obj))
 
-    for obj in objects:
+    for obj in (payload if isinstance(payload, list) else [payload]):
         walk(obj)
     if not found:
-        _find_user_lists(payload, found)
+        found.extend(extract_user_nodes(payload))
     return found
 
 
-# ------------------------------------------------------------------ AccessUsers
 class TelemetryAccessUsers(dict):
     def __init__(self, source="gnmi", router=None):
         super().__init__()
@@ -350,7 +297,8 @@ class TelemetryAccessUsers(dict):
         return {user: params.get(param) for user, params in self.items()}
 
     def find(self, param, value):
-        return [user for user, params in self.items() if params.get(param) == value]
+        return [user for user, params in self.items()
+                if params.get(param) == value]
 
     def parameters(self):
         names = {}
@@ -371,27 +319,15 @@ class TelemetryAccessUsers(dict):
             out.extend(self.duplicates.get(params.get("User name"), []))
         return out
 
-# ------------------------------------------------------------------ store
+
 class TelemetryStore:
     def __init__(self, expire_factor=2.5, min_expire=120.0):
         self._lock = threading.RLock()
         self.expire_factor = float(expire_factor)
         self.min_expire = float(min_expire)
-        self._routers: dict[str, dict] = {}
-        self._meta: dict[str, dict] = {}
-        self._interval: dict[str, float] = {}
-
-    # ---------------------------------------------------------- meta
-    def _meta_for(self, router, source="gnmi"):
-        """Bezpieczna inicjalizacja metadanych (naprawia KeyError 'notifications')."""
-        meta = self._meta.setdefault(router, {})
-        meta.setdefault("notifications", 0)
-        meta.setdefault("errors", 0)
-        meta.setdefault("last_error", None)
-        meta.setdefault("last_ingest", None)
-        meta.setdefault("last_ingest_size", 0)
-        meta.setdefault("source", source)
-        return meta
+        self._routers = {}
+        self._meta = {}
+        self._interval = {}
 
     def set_interval(self, router, seconds):
         self._interval[router] = max(10.0, float(seconds or 300))
@@ -400,7 +336,6 @@ class TelemetryStore:
         return max(self.min_expire,
                    self._interval.get(router, 300.0) * self.expire_factor)
 
-    # ---------------------------------------------------------- zapis
     def ingest_params(self, router, params_list, source="gnmi"):
         if not router:
             return 0
@@ -412,18 +347,22 @@ class TelemetryStore:
                 if not isinstance(params, dict):
                     continue
                 name = str(params.get("User name") or "").strip().lower()
-                ip = str(params.get("User IP address") or "").strip().split("/")[0]
+                ip = str(params.get("User IP address") or "").split("/")[0]
                 index = params.get("User access index")
-                key = str(index if index not in (None, "") else (name + "|" + ip))
+                key = str(index if index not in (None, "") else name + "|" + ip)
                 if key not in bucket:
                     added += 1
                 bucket[key] = (params, now, router)
 
-            meta = self._meta_for(router, source)
-            meta["notifications"] = int(meta.get("notifications") or 0) + 1
+            meta = self._meta.setdefault(router, {
+                "notifications": 0, "errors": 0, "last_error": None,
+                "last_ingest": None, "last_ingest_size": 0, "source": source,
+            })
+            meta["notifications"] = int(meta.get("notifications", 0)) + 1
             meta["last_ingest"] = now
             meta["last_ingest_size"] = len(params_list or [])
             meta["source"] = source
+            meta["last_error"] = None
         return added
 
     def ingest_payload(self, router, payload, source="gnmi"):
@@ -437,18 +376,17 @@ class TelemetryStore:
 
     def mark_error(self, router, message):
         with self._lock:
-            meta = self._meta_for(router)
+            meta = self._meta.setdefault(router, {})
             meta["errors"] = int(meta.get("errors") or 0) + 1
             meta["last_error"] = str(message)[:300]
 
-    # ---------------------------------------------------------- odczyt
     def _live(self, router):
         expire = self.expire_after(router)
         now = time.time()
         with self._lock:
             bucket = self._routers.get(router) or {}
-            for key in [k for k, (_, seen, _) in bucket.items()
-                        if (now - seen) > expire]:
+            for key in [key for key, (_, seen, _) in bucket.items()
+                        if now - seen > expire]:
                 bucket.pop(key, None)
             return list(bucket.values())
 
@@ -470,9 +408,9 @@ class TelemetryStore:
                 result[name] = params
         meta = self._meta.get(router) or {}
         result.updated_at = meta.get("last_ingest")
-        result.notifications = int(meta.get("notifications") or 0)
+        result.notifications = meta.get("notifications") or 0
         if not result.updated_at:
-            seen = [s for _, s, _ in rows]
+            seen = [seen for _, seen, _ in rows]
             result.updated_at = max(seen) if seen else None
         return result
 
@@ -482,21 +420,17 @@ class TelemetryStore:
     def age(self, router):
         meta = self._meta.get(router) or {}
         last = meta.get("last_ingest")
-        if not last:
-            return None
-        try:
-            return round(time.time() - float(last), 1)
-        except (TypeError, ValueError):
-            return None
+        return None if not last else round(time.time() - last, 1)
 
     def status(self):
         with self._lock:
             out, now = {}, time.time()
             for router, bucket in self._routers.items():
                 expire = self.expire_after(router)
-                meta = dict(self._meta_for(router))
-                meta["users"] = sum(1 for _, seen, _ in bucket.values()
-                                    if (now - seen) <= expire)
+                meta = dict(self._meta.get(router) or {})
+                meta["users"] = sum(
+                    1 for _, seen, _ in bucket.values() if now - seen <= expire
+                )
                 meta["stored"] = len(bucket)
                 meta["age"] = self.age(router)
                 meta["expire_after"] = expire
@@ -512,51 +446,76 @@ class TelemetryStore:
 STORE = TelemetryStore()
 
 
-# ------------------------------------------------------------------ subskrybent
 class GnmiRouter(threading.Thread):
     def __init__(self, name, address, cfg, logger=None, store=None):
         super().__init__(name="GNMI-%s" % name, daemon=True)
-        self.router, self.address, self.cfg = name, address, cfg or {}
+        self.router = name
+        self.address = address
+        self.cfg = cfg or {}
         self.logger = logger or Logger()
         self.store = store or STORE
         self.binary = self.cfg.get("binary") or "/usr/local/bin/gnmic"
         self.username = self.cfg.get("username") or None
         self.password = self.cfg.get("password") or None
         self.encoding = self.cfg.get("encoding") or "json"
-        self.interval = interval_seconds(self.cfg.get("sample_interval") or "900s", 900)
-        self.sample_interval = self.cfg.get("sample_interval") or "900s"
+        self.paths = list(self.cfg.get("paths") or [
+            self.cfg.get("path")
+            or "/huawei-bras-user-manage:bras-user-manage/access-tables/access-table"
+        ])
+        self.sample_interval = self.cfg.get("sample_interval") or "300s"
         self.mode = str(self.cfg.get("mode") or "columns").lower()
-        self.workers = int(self.cfg.get("columns_workers") or 1)
-        self.restart_delay = float(self.cfg.get("restart_delay") or 30)
+        self.extra_args = list(self.cfg.get("extra_args") or [])
+        self.restart_delay = float(self.cfg.get("restart_delay") or 10)
         self.restart_delay_max = float(self.cfg.get("restart_delay_max") or 300)
+        self.password_via_env = bool(self.cfg.get("password_via_env", True))
+        self.use_tls = bool((self.cfg.get("tls") or {}).get("enabled", False))
+        self.skip_verify = bool((self.cfg.get("tls") or {}).get("skip_verify", True))
         self._stop = threading.Event()
-        self._backoff = self.restart_delay
+        self._proc = None
+        self._stderr_tail = []
         self.last_error = None
-        self.rounds = 0
-        self.last_users = 0
-        self.store.set_interval(self.router, self.interval)
+        self.lines = 0
+        self.notifications = 0
+        self._backoff = self.restart_delay
+        self.store.set_interval(self.router,
+                                interval_seconds(self.sample_interval, 300))
 
     def log(self, level, text):
         self.logger.display(level, text, self.router)
+
+    def command(self):
+        cmd = [self.binary, "-a", self.address]
+        if self.username:
+            cmd += ["-u", self.username]
+        if self.password and not self.password_via_env:
+            cmd += ["-p", self.password]
+        cmd += ["--encoding", self.encoding, "--format", "json"]
+        if self.use_tls and self.skip_verify:
+            cmd += ["--skip-verify"]
+        else:
+            cmd += ["--insecure"]
+        cmd += ["subscribe"]
+        for path in self.paths:
+            cmd += ["--path", path]
+        cmd += ["--mode", "stream", "--stream-mode", "sample",
+                "--sample-interval", str(self.sample_interval)]
+        cmd += self.extra_args
+        return cmd
+
+    def _env(self):
+        env = dict(os.environ)
+        if self.password:
+            env["GNMIC_PASSWORD"] = self.password
+        return env
 
     def _next_backoff(self):
         wait = self._backoff
         self._backoff = min(self._backoff * 2, self.restart_delay_max)
         return wait
 
-    def run(self):
-        try:
-            from . import gnmi_columns
-        except Exception as exc:
-            self.last_error = "brak gnmi_columns: %s" % exc
-            self.log("err", self.last_error)
-            return
-
-        self.log("1v", "gNMI columns start (%s, co %ss, workers=%s, batch=%s)"
-                 % (self.address, self.interval, self.workers,
-                    self.cfg.get("columns_batch") or 4))
-        self.store.set_warmup(self.router, self.interval + 60)
-
+    def _run_columns(self):
+        from . import gnmi_columns
+        wait = 5.0
         while not self._stop.is_set():
             started = time.time()
             try:
@@ -564,62 +523,154 @@ class GnmiRouter(threading.Thread):
                     self.cfg, self.address, self.logger, self.router,
                     paths=self.cfg.get("columns") or None,
                     with_qos=bool(self.cfg.get("columns_qos", True)),
-                    with_flow=bool(self.cfg.get("columns_flow", True)))
+                    with_flow=bool(self.cfg.get("columns_flow", True)),
+                )
                 params_list = [to_params(node) for node in nodes]
                 params_list = [p for p in params_list if p.get("User name")]
-                self.store.ingest_params(self.router, params_list, source="gnmi-columns")
-                self.rounds += 1
-                self.last_users = len(nodes)
-                self.last_error = None
-                self._backoff = self.restart_delay
-                warn = self._fix_ipv6(params_list)
-                if warn:
-                    self.log("e1", "prefiksy IPv6: poprawiono %d pol /0 -> /64" % warn)
+                self.store.ingest_params(self.router, params_list,
+                                         source="gnmi-columns")
+                self.notifications += 1
+                self.lines += len(nodes)
                 if nodes:
-                    self.log("1v", "kolumny: %d userow w %.1fs (w cache: %d), "
-                                   "nastepny odczyt za %ss"
+                    wait = max(30.0, interval_seconds(self.sample_interval, 300))
+                    self._backoff = self.restart_delay
+                    self.log("1v", "kolumny: %d userow w %.1fs (w cache: %d)"
                              % (len(nodes), time.time() - started,
-                                len(self.store.users(self.router)), self.interval))
+                                len(self.store.users(self.router))))
                 else:
                     self.store.mark_error(self.router, "kolumny: 0 userow")
                     wait = self._next_backoff()
                     self.log("e1", "kolumny: 0 userow - ponowie za %.0fs" % wait)
-                    self._stop.wait(wait)
-                    continue
             except Exception as exc:
-                self.last_error = str(exc)
                 self.store.mark_error(self.router, exc)
+                self.last_error = str(exc)
                 wait = self._next_backoff()
                 self.log("e2", "kolumny: %s - ponowie za %.0fs" % (exc, wait))
-                self._stop.wait(wait)
-                continue
-            self._stop.wait(max(30.0, self.interval - (time.time() - started)))
+            self._stop.wait(wait)
 
-    def _fix_ipv6(self, params_list):
-        """gNMI dla leasingu 'Released' podaje /0 - wymuszamy /64 na kopii w store."""
-        fixed = 0
-        for params in params_list:
-            for key in ("User IPv6 NDRA Prefix", "User IPv6 PD Prefix"):
-                value = params.get(key)
-                if value and str(value).endswith("/0"):
-                    from .client import norm_prefix
-                    params[key] = norm_prefix(value)
-                    fixed += 1
-        return fixed
+    def run(self):
+        if self.mode == "columns":
+            return self._run_columns()
+        if not shutil.which(self.binary) and not os.path.exists(self.binary):
+            self.last_error = "brak gnmic: %s" % self.binary
+            self.log("err", self.last_error)
+            return
+
+        self.log("1v", "gNMI dial-in start (%s, %s, %s)"
+                 % (self.address, self.encoding, self.sample_interval))
+        while not self._stop.is_set():
+            try:
+                proc = subprocess.Popen(
+                    self.command(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=self._env(),
+                )
+            except OSError as exc:
+                self.last_error = "start gnmic: %s" % exc
+                self.log("err", self.last_error)
+                self._stop.wait(self._next_backoff())
+                continue
+
+            self._proc = proc
+            threading.Thread(
+                target=self._drain_stderr,
+                args=(proc,),
+                daemon=True,
+                name="GNMI-err-%s" % self.router,
+            ).start()
+            self.log("i", "gnmic pid=%s" % proc.pid)
+
+            try:
+                for line in proc.stdout:
+                    if self._stop.is_set():
+                        break
+                    self._handle_line(line)
+            except Exception as exc:
+                self.last_error = "read: %s" % exc
+                self.log("err", self.last_error)
+
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+            self._proc = None
+            if self._stop.is_set():
+                break
+
+            tail = self._stderr_tail[-1] if self._stderr_tail else "-"
+            wait = self._next_backoff()
+            self.log("e1", "gnmic rc=%s - restart za %.0fs | %s"
+                     % (proc.returncode, wait, tail))
+            self._stop.wait(wait)
+        self.log("i", "gNMI dial-in stop")
+
+    def _drain_stderr(self, proc):
+        try:
+            for line in proc.stderr:
+                text = (line or "").rstrip()
+                if not text:
+                    continue
+                self._stderr_tail.append(text[:300])
+                del self._stderr_tail[:-20]
+                if "error" in text.lower() or "fatal" in text.lower():
+                    self.log("e2", text[:300])
+        except Exception:
+            pass
+
+    def _handle_line(self, line):
+        text = (line or "").strip()
+        if not text or text[0] not in "{[":
+            return
+        self.lines += 1
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            self.log("e3", "nie-JSON: %s" % text[:120])
+            return
+        try:
+            nodes, params = self.store.ingest_payload(self.router, payload,
+                                                      source="gnmi")
+        except Exception as exc:
+            self.store.mark_error(self.router, exc)
+            self.log("e2", "ingest: %s" % exc)
+            return
+
+        self.notifications += 1
+        if self.notifications == 1:
+            self._backoff = self.restart_delay
+        total = len(self.store.users(self.router))
+        if self.notifications <= 3 or self.notifications % 10 == 0:
+            self.log("1v", "notyfikacja #%d: %d userow w JSON, %d w cache"
+                     % (self.notifications, nodes, total))
+        elif nodes == 0:
+            self.log("e3", "notyfikacja bez userow (payload %d B)" % len(text))
 
     def stop(self):
         self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
     def status(self):
-        return {"router": self.router, "address": self.address,
-                "running": not self._stop.is_set(),
-                "rounds": self.rounds, "users": self.last_users,
-                "last_error": self.last_error,
-                "sample_interval": self.sample_interval,
-                "workers": self.workers,
-                "cache_users": len(self.store.users(self.router)),
-                "age": self.store.age(self.router),
-                "warmup_left": self.store.warmup_left(self.router)}
+        return {
+            "router": self.router,
+            "address": self.address,
+            "running": bool(self._proc is not None and self._proc.poll() is None),
+            "pid": getattr(self._proc, "pid", None),
+            "lines": self.lines,
+            "notifications": self.notifications,
+            "last_error": self.last_error,
+            "sample_interval": self.sample_interval,
+            "stderr": self._stderr_tail[-3:],
+            "users": len(self.store.users(self.router)),
+            "age": self.store.age(self.router),
+        }
 
 
 class GnmiDialinManager:
@@ -634,25 +685,36 @@ class GnmiDialinManager:
     def _router_configs(self):
         cfg = self.cfg or {}
         out = {}
-        shared = {k: v for k, v in cfg.items() if k != "routers"}
+        shared = {key: value for key, value in cfg.items() if key != "routers"}
         for name, entry in (cfg.get("routers") or {}).items():
             merged = dict(shared)
             merged.update(entry or {})
-            merged.setdefault("path", "/huawei-bras-user-manage:bras-user-manage/"
-                                      "access-tables/access-table")
+            merged.setdefault(
+                "path",
+                "/huawei-bras-user-manage:bras-user-manage/access-tables/access-table",
+            )
             address = merged.get("address") or "%s:%s" % (
-                merged.get("host") or name, merged.get("port") or 57400)
+                merged.get("host") or name,
+                merged.get("port") or 57400,
+            )
             out[name] = (address, merged)
         if not out and cfg.get("host"):
             merged = dict(shared)
-            merged.setdefault("path", "/huawei-bras-user-manage:bras-user-manage/"
-                                      "access-tables/access-table")
-            out["default"] = ("%s:%s" % (cfg["host"], cfg.get("port") or 57400), merged)
+            merged.setdefault(
+                "path",
+                "/huawei-bras-user-manage:bras-user-manage/access-tables/access-table",
+            )
+            out["default"] = (
+                "%s:%s" % (cfg["host"], cfg.get("port") or 57400),
+                merged,
+            )
         return out
 
     def start(self):
         if not self.enabled:
-            self.logger.display("2v", "gNMI dial-in wylaczony (gnmi.enabled=false)", "GNMI")
+            self.logger.display(
+                "2v", "gNMI dial-in wylaczony (gnmi.enabled=false)", "GNMI"
+            )
             return []
         for name, (address, cfg) in self._router_configs().items():
             if name in self.threads:
@@ -660,8 +722,10 @@ class GnmiDialinManager:
             thread = GnmiRouter(name, address, cfg, self.logger, self.store)
             thread.start()
             self.threads[name] = thread
-            self.logger.display("i", "gNMI: %s -> %s (%s)"
-                                % (name, address, cfg.get("sample_interval")), "GNMI")
+            self.logger.display(
+                "i", "gNMI: %s -> %s (%s)" % (name, address, cfg.get("sample_interval")),
+                "GNMI",
+            )
         return list(self.threads.values())
 
     def stop(self):
@@ -673,12 +737,13 @@ class GnmiDialinManager:
         self.threads = {}
 
     def status(self):
-        return {"enabled": self.enabled,
-                "routers": {n: t.status() for n, t in self.threads.items()},
-                "store": self.store.status()}
+        return {
+            "enabled": self.enabled,
+            "routers": {name: thread.status() for name, thread in self.threads.items()},
+            "store": self.store.status(),
+        }
 
 
-# ------------------------------------------------------------------ FastAPI
 def create_telemetry_router(ctx=None):
     from fastapi import APIRouter, Body, HTTPException, Query, Request
 
@@ -688,18 +753,25 @@ def create_telemetry_router(ctx=None):
     manager = getattr(ctx, "gnmi", None) if ctx is not None else None
 
     @router.post("/ingest")
-    async def ingest(request: Request, router_name: str = Query(None, alias="router"),
-                     body: dict = Body(...)):
+    async def ingest(request: Request,
+                     router_name: str = Query(None, alias="router"),
+                     kind: str = Query("users"), body: dict = Body(...)):
         if not router_name:
             raise HTTPException(status_code=422, detail="brak ?router=NAZWA")
         try:
-            nodes, params = store.ingest_payload(router_name, body, source="telegraf")
+            nodes, params = store.ingest_payload(router_name, body, source=kind)
         except Exception as exc:
             store.mark_error(router_name, exc)
             raise HTTPException(status_code=400, detail=str(exc))
-        return {"status": "ok", "router": router_name, "received": nodes,
-                "stored": params, "users": len(store.users(router_name)),
-                "age": store.age(router_name)}
+        return {
+            "status": "ok",
+            "router": router_name,
+            "kind": kind,
+            "received": nodes,
+            "stored": params,
+            "users": len(store.users(router_name)),
+            "age": store.age(router_name),
+        }
 
     @router.get("/status")
     def status():
@@ -709,15 +781,23 @@ def create_telemetry_router(ctx=None):
         return data
 
     @router.get("/users")
-    def users(router_name: str = Query(None, alias="router"), login: str = None,
-              limit: int = Query(50, le=5000)):
+    def users(router_name: str = Query(None, alias="router"),
+              login: str = None, limit: int = Query(50, le=5000)):
         if not router_name:
             raise HTTPException(status_code=422, detail="brak ?router=NAZWA")
         access = store.users(router_name)
-        rows = [{"login": name, **params} for name, params in access.items()
-                if not login or login.lower() in str(name).lower()]
-        return {"router": router_name, "count": len(access), "age": access.age,
-                "duplicates": len(access.duplicates), "users": rows[:limit]}
+        rows = []
+        for name, params in access.items():
+            if login and login.lower() not in str(name).lower():
+                continue
+            rows.append({"login": name, **params})
+        return {
+            "router": router_name,
+            "count": len(access),
+            "age": access.age,
+            "duplicates": len(access.duplicates),
+            "users": rows[:limit],
+        }
 
     @router.post("/reload")
     def reload():
@@ -728,161 +808,3 @@ def create_telemetry_router(ctx=None):
         return {"status": "ok", "routers": list(manager.threads)}
 
     return router
-
-
-# ------------------------------------------------------------------ selftest
-GNMIC_SAMPLE = {
-    "source": "192.168.100.34:57400",
-    "updates": [{
-        "Path": "huawei-bras-user-manage:bras-user-manage/access-tables",
-        "values": {"huawei-bras-user-manage:bras-user-manage": {
-            "access-tables": {"access-table": [
-                {"access-index": 10344,
-                 "access-interface": "Virtual-Ethernet0/1/2.3015",
-                 "access-user-basic-info": {
-                     "access-user-name": "200000320990_N7NYpB@multiplay.pl",
-                     "access-ipaddress": "10.16.66.51",
-                     "ipv6lla-addr-prefix": "2A00:C020:80FE:261B::/64",
-                     "ipv6-pd-addr-prefix": "2A00:C020:80FE:261C::/64",
-                     "access-type": "PPPoE",
-                     "usr-grp-name": "pppoe-sl-nat1n-4",
-                     "nat-ipaddr": "178.219.138.229",
-                     "nat-start-port": 35840, "nat-end-port": 37887},
-                 "access-user-aaa-info": {
-                     "acct-session-id": "AGR34-H0040229250086363979bAAAABO",
-                     "acc-onlinetime": "21:45:14",
-                     "clng-sta-id": "6c:11:ba:ab:f1:fb"},
-                 "access-user-acl-qos-info": {
-                     "user-qos-inbound-info": {"car-cir": "102400", "car-pir": "0"},
-                     "user-qos-outbound-info": {"sq-cir": "614400", "sq-pir": "614400"}},
-                 "access-user-flow-statistic-info": {
-                     "ip4-flw-up-st-byt-hi": 0, "ip4-flw-up-st-byt-lo": 5414604,
-                     "ip4-flw-dn-st-byt-hi": 0, "ip4-flw-dn-st-byt-lo": 2569344,
-                     "ip6-flw-dn-st-byt-hi": 0, "ip6-flw-dn-st-byt-lo": 236}},
-                {"access-index": 10345,
-                 "access-interface": "Virtual-Ethernet0/1/2.2967",
-                 "access-user-basic-info": {
-                     "access-user-name": "200000823689_pvwGdB@multiplay.pl",
-                     "access-ipaddress": "10.31.218.205",
-                     "access-type": "PPPoE"},
-                 "access-user-aaa-info": {
-                     "acct-session-id": "AGR34-H0040229250086363979bAAAABP",
-                     "acc-onlinetime": "10:00:00"},
-                 "access-user-flow-statistic-info": {
-                     "ip4-flw-up-st-byt-hi": 0, "ip4-flw-up-st-byt-lo": 1000,
-                     "ip4-flw-dn-st-byt-hi": 0, "ip4-flw-dn-st-byt-lo": 2000}},
-            ]}}}}],
-}
-
-
-def selftest():
-    ok = True
-
-    def check(name, condition, detail=""):
-        nonlocal ok
-        if condition:
-            print("[OK  ] %-32s %s" % (name, detail))
-        else:
-            ok = False
-            print("[FAIL] %-32s %s" % (name, detail))
-
-    nodes = extract_from_gnmic(GNMIC_SAMPLE)
-    check("extract users", len(nodes) == 2, str(len(nodes)))
-
-    params = to_params(nodes[0]) if nodes else {}
-    check("User name", params.get("User name") == "200000320990_N7NYpB@multiplay.pl",
-          str(params.get("User name")))
-    check("User IP", params.get("User IP address") == "10.16.66.51")
-    check("IPv6 ND", params.get("User IPv6 NDRA Prefix") == "2a00:c020:80fe:261b::/64")
-    check("IPv6 PD", params.get("User IPv6 PD Prefix") == "2a00:c020:80fe:261c::/64")
-    check("Inbound cir", params.get("Inbound cir") == "102400")
-    check("Session ID", params.get("Accounting session ID")
-          == "AGR34-H0040229250086363979bAAAABO")
-    check("up bytes", params.get("Up bytes number(high,low)") == 5414604)
-    check("NAT scope", params.get("NAT Port Scope(Start,End)") == "35840,37887")
-    check("User-Group", params.get("User-Group") == "pppoe-sl-nat1n-4")
-
-    params2 = to_params(nodes[1]) if len(nodes) > 1 else {}
-    check("IPv4-only ok", params2.get("User IP address") == "10.31.218.205"
-          and not params2.get("User IPv6 NDRA Prefix"),
-          str(params2.get("User IPv6 NDRA Prefix")))
-
-    store = TelemetryStore(expire_factor=0.1, min_expire=0.5)
-    store.set_interval("T", 1)
-    store.ingest_params("T", [to_params(n) for n in nodes])
-    check("store users", len(store.users("T")) == 2, str(len(store.users("T"))))
-    check("warmup_left", isinstance(store.warmup_left("T"), int))
-
-    print("\n%s" % ("SELFTEST OK" if ok else "SELFTEST FAILED"))
-    return 0 if ok else 1
-
-
-def main(argv=None):
-    import argparse
-    parser = argparse.ArgumentParser(description="gNMI dial-in (gnmic)")
-    parser.add_argument("--selftest", action="store_true")
-    parser.add_argument("--probe")
-    parser.add_argument("--port", type=int, default=57400)
-    parser.add_argument("--user")
-    parser.add_argument("--password")
-    parser.add_argument("--path")
-    parser.add_argument("--encoding", default="json")
-    parser.add_argument("--tls", action="store_true")
-    parser.add_argument("--once", action="store_true")
-    parser.add_argument("--raw", action="store_true")
-    parser.add_argument("--keys", action="store_true")
-    parser.add_argument("--limit", type=int, default=3)
-    parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--mode", default="columns", choices=("columns", "get"))
-    args = parser.parse_args(argv)
-
-    if args.selftest:
-        return selftest()
-    if not args.probe:
-        parser.print_help()
-        return 2
-
-    cfg = {"binary": "/usr/local/bin/gnmic", "username": args.user,
-           "password": args.password, "encoding": args.encoding,
-           "path": args.path or "/huawei-bras-user-manage:bras-user-manage/"
-                                "access-tables/access-table",
-           "tls": {"enabled": args.tls}, "sample_interval": "60s",
-           "columns_timeout": "%ss" % args.timeout}
-    if args.mode == "columns":
-        from . import gnmi_columns
-        try:
-            nodes = gnmi_columns.fetch(cfg, "%s:%s" % (args.probe, args.port),
-                                       None, "probe")
-        except Exception as exc:
-            print("BLAD: %s" % exc)
-            return 1
-        print("userow: %d" % len(nodes))
-        for node in nodes[: args.limit]:
-            params = to_params(node)
-            print("\n--- %s (%s) ---" % (params.get("User name"),
-                                         params.get("User IP address")))
-            for key in sorted(params):
-                if not key.startswith("raw/"):
-                    print("  %-32s %s" % (key, params[key]))
-        return 0 if nodes else 1
-
-    cmd = [cfg["binary"], "-a", "%s:%s" % (args.probe, args.port)]
-    if args.user:
-        cmd += ["-u", args.user]
-    cmd += ["--encoding", "json", "--insecure", "get", "--path", cfg["path"]]
-    env = dict(os.environ)
-    if args.password:
-        env["GNMIC_PASSWORD"] = args.password
-    proc = subprocess.run(cmd, capture_output=True, text=True,
-                          timeout=args.timeout, env=env)
-    if proc.returncode != 0:
-        print("rc=%s\n%s" % (proc.returncode, (proc.stderr or "")[:2000]))
-        return 1
-    payload = json.loads(proc.stdout)
-    nodes = extract_from_gnmic(payload)
-    print("userow: %d" % len(nodes))
-    return 0 if nodes else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

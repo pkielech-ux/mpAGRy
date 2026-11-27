@@ -61,6 +61,10 @@ FIELD_ALIASES = {
     "rx-octets-raw": "rx_bytes_raw", "tx-octets-raw": "tx_bytes_raw",
     "rx-bytes": "rx_bytes", "tx-bytes": "tx_bytes", "rx_bytes": "rx_bytes",
     "tx_bytes": "tx_bytes",
+    "inbound-if": "inbound_if", "inbound_if": "inbound_if",
+    "parent": "inbound_if",
+    "uptime-raw": "uptime",
+    "calling-sid": "mac",
     "rx-pkts": "rx_pkts", "tx-pkts": "tx_pkts", "rx_packets": "rx_pkts",
     "tx_packets": "tx_pkts", "comp": "comp",
 }
@@ -222,27 +226,51 @@ def _is_header(cells):
     return "ifname" in lowered and "username" in lowered
 
 
+def _parse_positional(cells):
+    """Fallback dla wyjścia bez nagłówka (stare accel-ppp)."""
+    if not cells or not cells[0].lower().startswith(("ppp", "ipoe", "tun", "l2tp"):
+        return None
+    out = {"ifname": cells[0]}
+    if len(cells) > 1:
+        out["inbound_if"] = cells[1]
+    if len(cells) > 2:
+        out["username"] = cells[2]
+    if len(cells) > 3:
+        out["mac"] = cells[3]
+    if len(cells) > 4:
+        out["ip"] = cells[4]
+    if len(cells) > 5:
+        out["ip6"] = cells[5]
+    if len(cells) > 6:
+        out["ip6_dp"] = cells[6]
+    if len(cells) > 7:
+        out["band"] = cells[7]
+    if len(cells) > 8:
+        out["state"] = cells[8]
+    if len(cells) > 9:
+        out["rx_bytes_raw"] = cells[9]
+    if len(cells) > 10:
+        out["tx_bytes_raw"] = cells[10]
+    if len(cells) > 11:
+        out["rx_pkts"] = cells[11]
+    if len(cells) > 12:
+        out["tx_pkts"] = cells[12]
+    if len(cells) > 13:
+        out["uptime"] = cells[13]
+    return out
+
+
 def parse_sessions(text):
+    """Parsuje 'show sessions' po nagłówku kolumn, nigdy pozycyjnie po liczbie pól."""
     rows = []
     header = None
+
     for raw in (text or "").splitlines():
-        line = raw.rstrip()
-        if "|" not in line:
+        if "|" not in raw:
             continue
 
-        # KLUCZOWE: nie filtruj pustych komorek — zachowaj pozycje kolumn.
-        # Klient bez IPv6 ma pusta komorke "ip6" i bez tego cala reszta
-        # (ip6_dp, band, state, ...) przesuwa sie o 1 pozycje.
-        cells = [c.strip() for c in line.split("|")]
-        # accel NIE dokleja wiodacych/kocowych "|" — ale na wszelki wypadek:
-        if len(cells) >= 2 and cells[0] == "" and cells[-1] == "":
-            cells = cells[1:-1]
-        elif cells and cells[0] == "":
-            cells = cells[1:]
-        elif cells and cells[-1] == "":
-            cells = cells[:-1]
-
-        if not cells or all(not c for c in cells):
+        cells = [c.strip() for c in raw.split("|")]
+        if len(cells) < 2:
             continue
 
         lowered = [c.lower() for c in cells]
@@ -250,49 +278,20 @@ def parse_sessions(text):
             header = [FIELD_ALIASES.get(c, c) for c in lowered]
             continue
 
-        if header and len(cells) == len(header):
+        # Wiersz z danymi: uzupełnij brakujące ogonowe pola. Puste ip6/ip6dp
+        # NIE mogą przesuwać pól, bo puste już stoją w swoich kolumnach.
+        if header and len(cells) >= 3:
+            while len(cells) < len(header):
+                cells.append("")
             rows.append(dict(zip(header, cells)))
             continue
 
-        parsed = _parse_positional(cells)
-        if parsed:
-            rows.append(parsed)
+        if header is None:
+            parsed = _parse_positional(cells)
+            if parsed:
+                rows.append(parsed)
+
     return rows
-
-
-def _parse_positional(cells):
-    """Awaryjnie: brak naglowka (np. plain 'show sessions')."""
-    count = len(cells)
-    if not cells:
-        return None
-    if not cells[0].lower().startswith(("ppp", "ipoe", "if", "tun", "l2tp")):
-        return None
-    if count >= 14:
-        keys = ["ifname", "inbound_if", "username", "mac", "ip", "ip6", "ip6_dp",
-                "band", "state", "rx_bytes_raw", "tx_bytes_raw", "rx_pkts",
-                "tx_pkts", "uptime"]
-    elif count == 13:
-        keys = ["ifname", "username", "mac", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes_raw", "tx_bytes_raw", "rx_pkts", "tx_pkts", "uptime"]
-    elif count == 12:
-        keys = ["ifname", "username", "mac", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes_raw", "tx_bytes_raw", "rx_pkts", "uptime"]
-    elif count == 11:
-        keys = ["ifname", "username", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes_raw", "tx_bytes_raw", "rx_pkts", "uptime"]
-    elif count == 10:
-        keys = ["ifname", "username", "ip", "ip6", "ip6_dp", "band", "state",
-                "rx_bytes_raw", "tx_bytes_raw", "uptime"]
-    elif count == 9:
-        keys = ["ifname", "username", "ip", "band", "state", "rx_bytes_raw",
-                "tx_bytes_raw", "rx_pkts", "uptime"]
-    elif count == 8:
-        keys = ["ifname", "username", "ip", "band", "state", "rx_bytes_raw",
-                "tx_bytes_raw", "uptime"]
-    else:
-        keys = ["ifname", "username", "ip", "band", "uptime"][:count]
-    return dict(zip(keys, cells))
-
 
 # ------------------------------------------------------------------ klient
 class AccelClient:
@@ -503,43 +502,34 @@ class AccelRouter:
         return AccelClient(self.host, None, self.ports, self.username, self.password,
                            self.timeout, self.command_timeout, self.logger, self.name)
 
-    # ------------------------------------------------ odczyt
     def read_clients(self, client_cls=ClientPPPoE, ip6_network=None):
         ip6_network = ip6_network or norm6
-        try:
-            with self.client() as accel:
-                if accel.port not in (None, self.port):
-                    self.port = accel.port
-                rows = parse_sessions(accel.show_sessions())
-        except AccelError as exc:
-            self.last_error = str(exc)
-            self.logger.display("err", "%s" % exc, self.name)
-            raise
+        with self.client() as accel:
+            if accel.port not in (None, self.port):
+                self.port = accel.port
+            rows = parse_sessions(accel.show_sessions())
 
-        clients, skipped, no_v6 = {}, 0, 0
+        clients = {}
         for row in rows:
-            state = str(row.get("state") or "").lower()
-            if state and state not in ("active", "established", "up"):
-                continue
             ip = norm4(row.get("ip"))
             if not ip:
-                skipped += 1
+                # To nie jest błąd danych — tylko rekord nieużyteczny dla cache PPPoE.
+                continue
+
+            state = str(row.get("state") or "active").strip().lower()
+            if state not in ("active", "established", "up", ""):
                 continue
 
             tmp = client_cls()
-            tmp.iface = str(row.get("ifname") or "").strip().lower()
-            tmp.parent_iface = (str(row.get("inbound_if") or "").strip().lower()
-                                or None)
-            tmp.username = str(row.get("username") or "").strip().lower()
+            tmp.iface = str(row.get("ifname") or "").lower()
+            tmp.inbound_if = str(row.get("inbound_if") or row.get("inbound-if") or "").lower()
+            tmp.username = str(row.get("username") or "").lower()
             tmp.pppoe_ip = ip
-            tmp.mac = str(row.get("mac") or "").strip().lower()
-            tmp.session_id = str(row.get("session_id") or "").strip() or None
+            tmp.mac = norm_mac(row.get("mac") or row.get("calling-sid"))
 
-            # ND i PD niezaleznie - klient moze miec tylko PD albo tylko ND
+            # Puste ip6/ip6dp są poprawne: nie rozłączamy takich klientów.
             tmp.pppoe_ip6 = ip6_network(row.get("ip6"))
             tmp.pppoe_ip6_dp = ip6_network(row.get("ip6_dp"))
-            if not tmp.pppoe_ip6 and not tmp.pppoe_ip6_dp:
-                no_v6 += 1
 
             tmp.band = parse_rate(row.get("band"))
             tmp.state = state or "active"
@@ -548,7 +538,8 @@ class AccelRouter:
             tmp.tx_bytes = _raw_counter(row, "tx_bytes_raw", "tx_bytes")
             tmp.rx_pkts = _number(row.get("rx_pkts"))
             tmp.tx_pkts = _number(row.get("tx_pkts"))
-            tmp.uptime = parse_uptime(row.get("uptime"))
+            tmp.uptime = parse_uptime(row.get("uptime") or row.get("uptime-raw"))
+
             tmp.router = self.name
             tmp.router_kind = self.kind
             tmp.router_group = self.group
@@ -558,18 +549,14 @@ class AccelRouter:
             raw = dict(row)
             raw["_router"] = self.name
             raw["_port"] = self.port
-            raw["_inbound_if"] = tmp.parent_iface
             raw["_uptime_seconds"] = tmp.uptime
             raw["_collected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             tmp.raw = {k: v for k, v in raw.items() if k not in self.raw_exclude}
             tmp.collected_at = time.time()
+
             clients[tmp.pppoe_ip] = tmp
 
-        self.logger.display("2v", "telnet: %d sesji (bez IPv6: %d, pominieto "
-                                  "bez IPv4: %d)"
-                            % (len(clients), no_v6, skipped), self.name)
-        self.last_ok = time.time()
-        self.last_poll = time.time()
+        self.last_ok = self.last_poll = time.time()
         self.last_error = None
         return clients
 
