@@ -224,10 +224,12 @@ def _is_section_header(text):
     return bool(text) and text.endswith(":") and text.count(":") == 1
 
 """Warstwa zgodnosci: wszystko zyje teraz w application.router / application.client."""
-from .router import (  # noqa: F401
-    AccessUsers, Router, RouterPool, normalize_huawei_interface,
+from .router import (
+    Router, RouterPool, normalize_huawei_interface,
     parse_cid_table, parse_pppoe_brief,
 )
+
+from .netnorm import AccessUsers
 
 __all__ = ["AccessUsers", "Router", "RouterPool", "parse_access_users",
            "build_clients", "normalize_huawei_interface", "parse_cid_table",

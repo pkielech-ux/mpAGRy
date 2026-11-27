@@ -161,3 +161,34 @@ def group_interface(client: Any) -> str:
         if value:
             return str(value).strip().lower()
     return str(getattr(client, "iface", "") or "").strip().lower()
+
+
+class AccessUsers(dict):
+    """Wynik 'display access-user ...': login -> parametry sesji."""
+
+    def __init__(self):
+        super().__init__()
+        self.duplicates = {}
+
+    def get_param(self, username, param, default=None):
+        return self.get(username, {}).get(param, default)
+
+    def column(self, param):
+        return {
+            user: params.get(param)
+            for user, params in self.items()
+        }
+
+    def find(self, param, value):
+        return [
+            user
+            for user, params in self.items()
+            if params.get(param) == value
+        ]
+
+    def parameters(self):
+        names = {}
+        for params in self.values():
+            names.update(dict.fromkeys(params))
+        return list(names)
+

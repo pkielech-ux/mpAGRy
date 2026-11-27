@@ -18,6 +18,7 @@ import threading
 import time
 
 from .huawei_access import parse_interface_brief_up
+from .netnorm import AccessUsers
 
 import paramiko
 
