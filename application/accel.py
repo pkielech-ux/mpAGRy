@@ -228,7 +228,7 @@ def _is_header(cells):
 
 def _parse_positional(cells):
     """Fallback dla wyjścia bez nagłówka (stare accel-ppp)."""
-    if not cells or not cells[0].lower().startswith(("ppp", "ipoe", "tun", "l2tp"):
+    if not cells or not cells[0].lower().startswith(("ppp", "ipoe", "tun", "l2tp")):
         return None
     out = {"ifname": cells[0]}
     if len(cells) > 1:
