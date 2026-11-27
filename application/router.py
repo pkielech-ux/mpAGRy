@@ -248,68 +248,74 @@ def parse_access_users(raw) -> AccessUsers:
 
 
 def parse_pppoe_brief(raw):
-    """Parsuje krotkie 'display access-user user-type pppoe [brief]'.
+    """CID + unikalne interfejsy z 'display access-user user-type pppoe'.
 
-    Zwraca: (cids, ifaces, total). Interfejsy sa znormalizowane i unikalne.
+    Zwraca: (cids, ifaces, total).
+    Format jest tolerancyjny na rozne wersje NE8000:
+      - naglowek UserID,
+      - CID w pierwszej kolumnie,
+      - interfejs VE/Virtual-Ethernet/Eth-Trunk/GE.
     """
     cids = []
     ifaces = []
     seen_cids = set()
     seen_ifaces = set()
-    in_table = False
     total = None
 
     for original in (raw or "").splitlines():
-        line = original.rstrip("\r")
-        stripped = line.strip()
+        stripped = original.strip()
         if not stripped:
             continue
-        low = stripped.lower()
 
+        low = stripped.lower()
+        if low.startswith("total users"):
+            match = re.search(r"(\d+)\s*$", low)
+            if match:
+                total = int(match.group(1))
+            continue
+
+        # Naglowek tabeli lub koniec sekcji.
         if (
-            ("userid" in low or "cid" in low or "index" in low)
-            and ("username" in low or "interface" in low or "ip" in low)
+            "userid" in low
+            or low.startswith("interface")
+            or low.startswith("ip address")
+            or low.startswith("ipv6 address")
+            or low.startswith("mac")
+            or low.startswith("vlan")
         ):
-            in_table = True
             continue
         if SEPARATOR_RE.match(stripped) or PROMPT_LINE_RE.match(stripped):
-            continue
-        match = re.match(r"^total\s+(\d+)", low)
-        if match:
-            total = int(match.group(1))
-            if in_table:
-                break
             continue
         if low.startswith(("info:", "error:")):
             continue
 
-        head = re.match(r"^\s{0,6}(\d+)\s+(\S+)\s*$", original)
-        if not head:
+        # CID musi byc na poczatku wiersza, niezaleznie od naglowka.
+        match = re.match(r"^(\d+)\s+(\S+)\s*$", stripped)
+        if not match:
             continue
 
-        username = head.group(2)
-        tokens = original.split()
-        if not (in_table or ("@" in username and len(tokens) >= 4)):
-            continue
+        username = match.group(2)
+        tokens = stripped.split()
         if len(tokens) < 4:
             continue
+        if "@" not in username:
+            continue
 
-        cid = int(head.group(1))
+        cid = int(match.group(1))
         if cid not in seen_cids:
             seen_cids.add(cid)
             cids.append(cid)
 
+        # Szukamy nazwy interfejsu w kolejnych tokenach.
         for token in tokens[2:]:
-            if not IFACE_TOKEN_RE.match(token):
-                continue
-            iface = normalize_huawei_interface(token)
-            if iface not in seen_ifaces:
-                seen_ifaces.add(iface)
-                ifaces.append(iface)
-            break
+            if IFACE_TOKEN_RE.match(token):
+                iface = normalize_huawei_interface(token)
+                if iface not in seen_ifaces:
+                    seen_ifaces.add(iface)
+                    ifaces.append(iface)
+                break
 
     return cids, ifaces, total
-
 
 def parse_pppoe_brief_cids(raw):
     """Alias zgodnosciowy dla starszych wersji kodu."""
@@ -773,19 +779,22 @@ class Router:
 
     def _fetch_interfaces_chunked(self):
         cids, ifaces = self._collect_cids_list()
+
         if not ifaces:
-            if not cids:
-                return AccessUsers()
-            self.logger.display("e3", "brak interfejsow -> CID", self.name)
-            return self._run_queue_workers(
-                ["display access-user user-id %s" % cid for cid in cids],
-                "CID",
+            self.logger.display(
+                "e3", "brak interfejsow -> bulk", self.name
             )
+            raw = self.send_command(
+                "display access-user user-type pppoe verbose nop"
+            )
+            return parse_access_users(raw)
+
         commands = [
             "display access-user interface %s verbose nop" % iface
             for iface in ifaces
         ]
         return self._run_queue_workers(commands, "IFACE")
+
 
     def display_access_users(self, username=None):
         source = str(

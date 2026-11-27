@@ -332,6 +332,17 @@ def _pick(params, names):
             return value
     return None
 
+def _hms_to_seconds(value):
+    """'01:02:03' lub '12:34:56' -> sekundy; None przy błędzie/braku."""
+    if value is None:
+        return None
+    try:
+        hours, minutes, seconds = (
+            int(part) for part in str(value).split(":")
+        )
+    except (AttributeError, ValueError):
+        return None
+    return hours * 3600 + minutes * 60 + seconds
 
 # ---------------------------------------------------------------------------
 # Model
@@ -622,6 +633,139 @@ class ClientPPPoE:
             item.get("port_start"),
             item.get("port_end"),
         )
+
+    # ------------------------------------------------------------- raw/cache
+    def backfill_from_raw(self):
+        """Uzupełnia brakujące pola klienta na podstawie self.raw.
+
+        self.raw zawiera pełny rekord 'display access-user ... verbose'
+        (albo znormalizowaną telemetrię gNMI). Celem jest odbudowanie
+        informacji diagnostycznych, NIE wymuszanie zmian w compare().
+        """
+        params = self.raw or {}
+        if not isinstance(params, dict):
+            return self
+
+        # Tożsamość i adresacja.
+        self.session_id = (
+            self.session_id
+            or extract_session_id(params)
+            or clean_value(params.get("_session_id"))
+        )
+        self.username = str(
+            self.username or params.get("User name") or ""
+        ).strip().lower()
+        self.pppoe_ip = (
+            self.pppoe_ip
+            or clean_ip4(params.get("User IP address"))
+            or ""
+        )
+        self.iface = str(
+            self.iface
+            or params.get("User access interface")
+            or params.get("_iface")
+            or ""
+        ).lower()
+
+        if not self.pppoe_ip6:
+            prefix = clean_value(params.get("User IPv6 NDRA Prefix"))
+            if prefix:
+                self.pppoe_ip6 = norm_prefix(prefix)
+
+        if not self.pppoe_ip6_dp:
+            prefix = clean_value(params.get("User IPv6 PD Prefix"))
+            if prefix:
+                self.pppoe_ip6_dp = norm_prefix(prefix)
+
+        if not self.mac:
+            mac = (
+                params.get("Calling-station-id")
+                or params.get("User MAC")
+                or ""
+            )
+            self.mac = str(mac).strip().lower().replace("-", "")
+
+        if not self.user_group:
+            group = clean_value(
+                params.get("User-Group")
+                or params.get("usr-grp-name")
+            )
+            if group:
+                self.user_group = group
+
+        # Prędkość konfigurowana.
+        if not self.band:
+            down = first_int(params.get("Outbound cir"))
+            up = first_int(params.get("Inbound cir"))
+            if down is not None and up is not None:
+                self.band = "%s/%s" % (down, up)
+
+        # RX = download (Down); TX = upload (Up).
+        if not self.rx_bytes:
+            self.rx_bytes = (
+                parse_bytes_value(params.get("Down bytes number(high,low)"))
+                + parse_bytes_value(
+                    params.get("IPV6 Down bytes number(high,low)")
+                )
+            )
+        if not self.tx_bytes:
+            self.tx_bytes = (
+                parse_bytes_value(params.get("Up bytes number(high,low)"))
+                + parse_bytes_value(
+                    params.get("IPV6 Up bytes number(high,low)")
+                )
+            )
+        if not self.rx_pkts:
+            self.rx_pkts = (
+                parse_bytes_value(params.get("Down packets number(high,low)"))
+                + parse_bytes_value(
+                    params.get("IPV6 Down packets number(high,low)")
+                )
+            )
+        if not self.tx_pkts:
+            self.tx_pkts = (
+                parse_bytes_value(params.get("Up packets number(high,low)"))
+                + parse_bytes_value(
+                    params.get("IPV6 Up packets number(high,low)")
+                )
+            )
+
+        if self.uptime is None:
+            self.uptime = _hms_to_seconds(
+                params.get("Online time (h:min:sec)")
+            )
+
+        if self.state in (None, ""):
+            state = str(params.get("State") or "").strip().lower()
+            self.state = (
+                "active"
+                if state in ("used", "active", "up", "")
+                else state
+            )
+
+        if self.started is None:
+            self.started = self.band != "64/64"
+
+        # apply_huawei_params dodaje User-Group, limity i realtime.
+        try:
+            self.apply_huawei_params(params)
+        except Exception:
+            pass
+
+        # Telemetria może nie zawierać pełnych nazw liczników.
+        for key, value in params.items():
+            match = REALTIME_RE.match(str(key).strip())
+            if match and key not in self.rates:
+                kbps = kbyte_per_min_to_kbps(value)
+                if kbps is not None:
+                    family = match.group(1).lower()
+                    direction = match.group(2).lower()
+                    self.rates["%s_%s" % (family, direction)] = kbps
+
+        if self.collected_at is None:
+            self.collected_at = params.get("_collected_at")
+
+        return self
 
     def raw_rows(self):
         return [
