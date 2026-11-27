@@ -599,6 +599,7 @@ class Router:
 
     # -------------------------------------------------------------- gNMI
     def _telemetry_clients(self):
+        """Zwraca AccessUsers z gNMI, NIE gotowe ClientPPPoE."""
         store = self.telemetry_store
         if store is None:
             try:
@@ -611,25 +612,34 @@ class Router:
 
         try:
             age = store.age(self.name)
-            params = store.param_list(self.name)
+            users = store.users(self.name)
         except Exception as exc:
             self.logger.display("e3", "gNMI store: %s" % exc, self.name)
             return None
 
-        max_age = self.access_telemetry_max_age
-        if params and (age is None or age <= max_age):
-            clients = self.to_pppoe_clients(params)
+        if not users:
             self.logger.display(
-                "2v", "gNMI: %d sesji (wiek %ss)" % (len(clients), age),
+                "2v", "gNMI: brak danych dla %s" % self.name, self.name
+            )
+            return None
+
+        max_age = self.access_telemetry_max_age
+        if age is not None and age > max_age:
+            self.logger.display(
+                "e3",
+                "gNMI: brak/stare dane (age=%ss > %ss)"
+                % (age, max_age),
                 self.name,
             )
-            return clients
+            return None
 
         self.logger.display(
-            "e3", "gNMI: brak/stare dane (age=%ss > %ss)"
-            % (age, max_age), self.name,
+            "2v",
+            "gNMI: %d sesji (wiek %ss)" % (len(users), age),
+            self.name,
         )
-        return None
+        return users
+
 
     def _collect_cids_list(self):
         if self.cid_source != "summary":
@@ -778,22 +788,23 @@ class Router:
         return self._run_queue_workers(commands, "IFACE")
 
     def display_access_users(self, username=None):
-        source = str(self.access_source or self.fetch_mode or "auto").lower()
+        source = str(
+            self.access_source or self.fetch_mode or "auto"
+        ).lower()
+
         if source in ("auto", "telemetry", "gnmi"):
-            clients = self._telemetry_clients()
-            if clients is not None:
-                return clients
+            users = self._telemetry_clients()
+            if users is not None:
+                return users
+
             if source == "telemetry":
                 return AccessUsers()
 
-            # Pierwszy gNMI moze jeszcze trwac: krotki warmup bez zalewania SSH.
             self.logger.display(
-                "e3", "gNMI: pierwszy odczyt jeszcze trwa - czekam",
+                "e3",
+                "gNMI: pierwszy odczyt jeszcze trwa - czekam",
                 self.name,
             )
-            if username is None:
-                return AccessUsers()
-            return self._ssh_access_users(username)
 
         return self._ssh_access_users(username)
 
@@ -820,29 +831,38 @@ class Router:
 
     def to_pppoe_clients(self, users, client_cls=ClientPPPoE, ip6_network=None):
         ip6_network = ip6_network or norm_prefix
+
         sessions = []
         if isinstance(users, AccessUsers):
             sessions = users.param_list()
         elif isinstance(users, dict):
+            duplicates = getattr(users, "duplicates", {}) or {}
             for name, params in users.items():
                 sessions.append(params)
-                if isinstance(users, AccessUsers):
-                    sessions.extend(users.duplicates.get(name, []))
+                sessions.extend(duplicates.get(name, []))
+        else:
+            sessions = list(users or [])
 
         clients = {}
+
         for params in sessions:
             if not isinstance(params, dict):
                 continue
+
             ip = clean_ip4(params.get("User IP address"))
             if not ip:
                 continue
 
-            access_type = str(params.get("User access type") or "").lower()
+            access_type = str(
+                params.get("User access type") or ""
+            ).lower()
             if access_type and "pppoe" not in access_type:
                 continue
 
             tmp = client_cls()
-            tmp.iface = str(params.get("User access interface") or "").lower()
+            tmp.iface = str(
+                params.get("User access interface") or ""
+            ).lower()
             tmp.username = str(params.get("User name") or "").lower()
             tmp.session_id = extract_session_id(params)
             tmp.pppoe_ip = ip
@@ -858,8 +878,8 @@ class Router:
             tmp.pppoe_ip6_dp = ip6_network(ip6_dp) if ip6_dp else None
 
             mac = (
-                params.get("Calling-station-id")
-                or params.get("User MAC", "")
+                    params.get("Calling-station-id")
+                    or params.get("User MAC", "")
             )
             tmp.mac = str(mac or "").lower().replace("-", "")
 
@@ -867,34 +887,41 @@ class Router:
             up = _int(params.get("Inbound cir"))
             tmp.band = (
                 "%s/%s" % (down, up)
-                if down is not None and up is not None else None
+                if down is not None and up is not None
+                else None
             )
             tmp.started = tmp.band != "64/64"
 
             state = str(params.get("State") or "").lower()
-            tmp.state = "active" if state in ("used", "active", "up", "") else state
+            tmp.state = (
+                "active"
+                if state in ("used", "active", "up", "")
+                else state
+            )
 
-            # RX = Down (do klienta), TX = Up (od klienta).
             tmp.rx_bytes = (
-                _counter(params, "Down bytes number(high,low)")
-                + _counter(params, "IPV6 Down bytes number(high,low)")
+                    _counter(params, "Down bytes number(high,low)")
+                    + _counter(params, "IPV6 Down bytes number(high,low)")
             )
             tmp.tx_bytes = (
-                _counter(params, "Up bytes number(high,low)")
-                + _counter(params, "IPV6 Up bytes number(high,low)")
+                    _counter(params, "Up bytes number(high,low)")
+                    + _counter(params, "IPV6 Up bytes number(high,low)")
             )
             tmp.rx_pkts = (
-                _counter(params, "Down packets number(high,low)")
-                + _counter(params, "IPV6 Down packets number(high,low)")
+                    _counter(params, "Down packets number(high,low)")
+                    + _counter(params, "IPV6 Down packets number(high,low)")
             )
             tmp.tx_pkts = (
-                _counter(params, "Up packets number(high,low)")
-                + _counter(params, "IPV6 Up packets number(high,low)")
+                    _counter(params, "Up packets number(high,low)")
+                    + _counter(params, "IPV6 Up packets number(high,low)")
             )
-            tmp.uptime = _hms_to_seconds(params.get("Online time (h:min:sec)"))
+            tmp.uptime = _hms_to_seconds(
+                params.get("Online time (h:min:sec)")
+            )
 
             raw = {
-                key: value for key, value in params.items()
+                key: value
+                for key, value in params.items()
                 if key not in self.raw_exclude
             }
             raw["_router"] = self.name
@@ -909,18 +936,28 @@ class Router:
                 try:
                     apply(params)
                 except Exception as exc:
-                    self.logger.display("e3", "apply_huawei_params: %s" % exc,
-                                        self.name)
+                    self.logger.display(
+                        "e3",
+                        "apply_huawei_params: %s" % exc,
+                        self.name,
+                    )
+
             clients[ip] = tmp
+
         return clients
 
     def read_clients(self, client_cls=ClientPPPoE, ip6_network=None):
-        clients = self.display_access_users()
-        clients = self.to_pppoe_clients(clients, client_cls, ip6_network)
+        users = self.display_access_users()
+        clients = self.to_pppoe_clients(
+            users,
+            client_cls=client_cls,
+            ip6_network=ip6_network,
+        )
         self.last_ok = time.time()
         self.last_poll = self.last_ok
         self.last_error = None
         return clients
+
 
     # -------------------------------------------------------------- terminate/status
     TERMINATE_DEFAULT = {
