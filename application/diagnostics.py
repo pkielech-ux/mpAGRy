@@ -45,8 +45,11 @@ SHOW_FIELDS = {
 }
 
 RADACCT_COLS = [
-    "start", "stop", "ip", "session_id", "cause", "duration", "rx", "tx", "nas",
+    "start", "stop", "ip", "session_id", "cause",
+    "duration", "rx", "tx", "nas", "active",
 ]
+
+
 RADACCT_ALIGN = {"duration": "r", "rx": "r", "tx": "r"}
 NAT444_COLS = [
     "public_ip", "ports", "framed_ip", "session_id",
@@ -330,14 +333,19 @@ class Diagnostics:
         self.logger = logger
         cfg = ((getattr(ctx, "cfg", {}) or {}).get("pppoe") or {})
         diag_cfg = cfg.get("diagnostics") or {}
-        self.nat444_days = int(diag_cfg.get("nat444_days", 7))
-        self.timeline_days = int(diag_cfg.get("timeline_days", 7))
         self.timeline_fallback_days = int(
             diag_cfg.get("timeline_fallback_days", 30)
         )
-        self.history_limit = int(diag_cfg.get("history_limit", 10))
-        self.max_targets = int(diag_cfg.get("max_targets", 25))
         self.action_limit = int(diag_cfg.get("action_limit", 100))
+
+        self.nat444_days = int(cfg.get("nat444_days", 7))
+        self.radacct_days = int(cfg.get("radacct_days", 60))
+        self.timeline_days = int(cfg.get("timeline_days", 7))
+        self.timeline_fallback_days = int(cfg.get("timeline_fallback_days", 30))
+        self.history_limit = int(cfg.get("history_limit", 10))
+        self.max_targets = int(cfg.get("max_targets", 25))
+        self.action_limit = int(cfg.get("action_limit", 100))
+
         self.last_radacct_error = None
 
     # ---------------------------------------------------------- podstawy
@@ -483,19 +491,49 @@ class Diagnostics:
 
     def _radacct(self, ident, days=None, limit=None, active_only=False):
         self.last_radacct_error = None
-        days = int(days or self.nat444_days)
+        days = int(days or self.radacct_days)
         limit = int(limit or self.history_limit)
+
         try:
-            return self.ctx.db.pppoe_history(
+            rows = self.ctx.db.pppoe_history(
                 ident=ident,
                 days=days,
                 limit=limit,
                 active_only=active_only,
             ) or []
+        except TypeError:
+            try:
+                rows = self.ctx.db.pppoe_history(
+                    ident,
+                    days=days,
+                    limit=limit,
+                ) or []
+            except Exception as exc:
+                self.last_radacct_error = "%s: %s" % (
+                    type(exc).__name__, exc,
+                )
+                rows = []
         except Exception as exc:
-            self.last_radacct_error = "%s: %s" % (type(exc).__name__, exc)
-            self._log("exception", "radacct: %s" % self.last_radacct_error)
+            self.last_radacct_error = "%s: %s" % (
+                type(exc).__name__, exc,
+            )
+            rows = []
+
+        if self.last_radacct_error:
+            self.logger.log(
+                "exception",
+                "radacct: %s" % self.last_radacct_error,
+                "DIAG",
+            )
             return []
+
+        for row in rows:
+            active = bool(row.get("active"))
+            row["active"] = "ACTIVE" if active else "CLOSED"
+            if active:
+                # Nie pokazujemy sztucznego czasu trwania dla otwartej sesji.
+                row["duration"] = "—"
+        return rows
 
     # ---------------------------------------------------------- statystyki
     def stats(self):
@@ -850,21 +888,56 @@ class Diagnostics:
         sessions = self._match_ident(ident)
         if not sessions:
             hist = self._radacct(ident, days=days, limit=limit)
-            result["notes"].append(
-                "brak aktywnej sesji w cache dla %s (offline?)" % ident
+            result["found"] = False
+            result["session"] = None
+            result["history"] = hist
+
+            latest = hist[0] if hist else None
+            active = next(
+                (row for row in hist if row.get("active") == "ACTIVE"),
+                None,
             )
-            if self.last_radacct_error:
-                result["notes"].append("radacct: %s" % self.last_radacct_error)
-            if hist:
-                result["tables"].append(
-                    _table(
-                        "radacct (%s dni)" % days,
-                        RADACCT_COLS,
-                        hist,
-                        align=RADACCT_ALIGN,
-                    )
+            current = active or latest
+
+            if current:
+                is_active = current.get("active") == "ACTIVE"
+                result["kv"].append(_kv("Klient poza cache PPPoE", [
+                    ("stan", "ONLINE w radacct (brak w cache)" if is_active
+                    else "OFFLINE (brak sesji w cache)"),
+                    ("login", current.get("username") or ident),
+                    ("IPv4", current.get("ip") or "-"),
+                    ("router / NAS", current.get("nas") or "-"),
+                    ("session_id", current.get("session_id") or "-"),
+                    ("acctuniqueid", current.get("unique_id") or "-"),
+                    ("poczatek sesji", current.get("start") or "-"),
+                    ("koniec sesji", current.get("stop") or "nadal aktywna"),
+                    ("powod zakonczenia", current.get("cause") or "-"),
+                    ("czas trwania", current.get("duration") or "—"),
+                    ("RX / TX", "%s / %s" % (
+                        current.get("rx") or "-",
+                        current.get("tx") or "-",
+                    )),
+                ]))
+            else:
+                result["notes"].append(
+                    "brak aktywnej sesji w cache dla %s; brak wpisow w radacct "
+                    "za ostatnie %s dni" % (ident, days)
                 )
+
+            if self.last_radacct_error:
+                result["notes"].append(
+                    "radacct: %s" % self.last_radacct_error
+                )
+
+            if hist:
+                result["tables"].append(_table(
+                    "radacct (%s dni, %s sesji)" % (days, len(hist)),
+                    RADACCT_COLS,
+                    hist,
+                    align=RADACCT_ALIGN,
+                ))
             return result
+
 
         result["found"] = True
         for session in sessions:

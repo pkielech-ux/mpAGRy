@@ -381,7 +381,11 @@ class DB:
             "stop": str(stop) if stop else None,
             "start_ts": start.timestamp() if start else None,
             "stop_ts": stop.timestamp() if stop else None,
-            "duration": human_duration(seconds),
+            "duration": (
+                human_duration(seconds)
+                if stop is not None
+                else None
+            ),
             "rx": human_bytes(row.get("acctinputoctets")),
             "tx": human_bytes(row.get("acctoutputoctets")),
             "cause": row.get("acctterminatecause"),

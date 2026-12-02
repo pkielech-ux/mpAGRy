@@ -392,6 +392,162 @@ class ClientPPPoE:
     collected_at: float | None = None
     seen_at: float | None = None
 
+    def backfill_from_raw(self):
+        """Uzupelnia uptime, liczniki i realtime z RAW gNMI/SSH.
+
+        Metoda jest idempotentna i nie zmienia prawidlowych wartosci.
+        Kierunki: RX = Down bytes (do klienta), TX = Up bytes (od klienta).
+        """
+        import ipaddress
+        import re
+        import time
+
+        raw = self.raw if isinstance(self.raw, dict) else {}
+        values = {}
+
+        def norm(name):
+            return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+        def put(canonical, value):
+            if value not in (None, "", "-"):
+                values[canonical] = value
+
+        def walk(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if isinstance(value, dict):
+                        walk(value)
+                    else:
+                        put(norm(key), value)
+
+        # RAW zwykly oraz RAW spakowany jako 'raw/sciezka/do/pola'.
+        for key, value in raw.items():
+            if isinstance(value, dict):
+                walk(value)
+            else:
+                put(norm(str(key).rsplit("/", 1)[-1]), value)
+
+        def counter(value):
+            if value is None:
+                return None
+            if isinstance(value, bool):
+                return int(value)
+            if isinstance(value, (int, float)):
+                return int(value)
+            if isinstance(value, dict):
+                for high in ("high", "High", "hi"):
+                    if high in value:
+                        try:
+                            low = value.get("low", value.get("Low", 0)) or 0
+                            return (int(value[high]) << 32) + int(low)
+                        except (TypeError, ValueError):
+                            return None
+                for name in ("value", "bytes", "packets", "count"):
+                    if name in value:
+                        return counter(value[name])
+                return None
+            match = re.search(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", str(value))
+            if match:
+                return (int(match.group(1)) << 32) + int(match.group(2))
+            match = re.match(r"^\s*(\d+)", str(value))
+            return int(match.group(1)) if match else None
+
+        aliases = {
+            "acconlinetime": "Online time (h:min:sec)",
+            "accstarttime": "Access start time",
+            "accountingsessionid": "Accounting session ID",
+            "acctsessionid": "Accounting session ID",
+            "clngstaid": "Calling-station-id",
+            "accessusername": "User name",
+            "accessipaddress": "User IP address",
+            "accessinterface": "User access interface",
+            "accessmacaddress": "User MAC",
+            "accesstype": "User access type",
+            "usrgrpname": "User-Group",
+            "ipv6llaaddrprefix": "User IPv6 NDRA Prefix",
+            "ipv6pdaddrprefix": "User IPv6 PD Prefix",
+            "carcir": "Inbound cir",
+            "sqcir": "Outbound cir",
+            "carpir": "Inbound pir",
+            "sqpir": "Outbound pir",
+            "ip4acctupflw": "Ipv4 Realtime speed inbound",
+            "ip4acctdnflw": "Ipv4 Realtime speed outbound",
+            "ip6acctupflw": "Ipv6 Realtime speed inbound",
+            "ip6acctdnflw": "Ipv6 Realtime speed outbound",
+            "ip4flwupstbyt": "Up bytes number(high,low)",
+            "ip4flwdnstbyt": "Down bytes number(high,low)",
+            "ip4flwupstpkt": "Up packets number(high,low)",
+            "ip4flwdnstpkt": "Down packets number(high,low)",
+            "ip6flwupstbyt": "IPV6 Up bytes number(high,low)",
+            "ip6flwdnstbyt": "IPV6 Down bytes number(high,low)",
+            "ip6flwupstpkt": "IPV6 Up packets number(high,low)",
+            "ip6flwdnstpkt": "IPV6 Down packets number(high,low)",
+            "timlimt": "Session time limit",
+            "timremain": "Time remained(s)",
+            "natipaddr": "NAT IP address",
+            "natstartport": "NATStartPort",
+            "natendport": "NATEndPort",
+            "usedflag": "State",
+        }
+        for source, canonical in aliases.items():
+            if source in values:
+                put(canonical, values[source])
+
+        if not self.session_id and values.get("Accounting session ID"):
+            self.session_id = str(values["Accounting session ID"])
+        if not self.username and values.get("User name"):
+            self.username = str(values["User name"]).lower()
+        if not self.iface and values.get("User access interface"):
+            self.iface = str(values["User access interface"]).lower()
+        if not self.user_group and values.get("User-Group"):
+            self.user_group = str(values["User-Group"])
+
+        if not self.mac:
+            mac = values.get("Calling-station-id") or values.get("User MAC")
+            if mac:
+                self.mac = re.sub(r"[^0-9a-f]", "", str(mac).lower())
+
+        if self.uptime is None and values.get("Online time (h:min:sec)"):
+            try:
+                hours, minutes, seconds = (
+                    int(part)
+                    for part in str(
+                    values["Online time (h:min:sec)"]
+                ).split(":")
+                )
+                self.uptime = hours * 3600 + minutes * 60 + seconds
+            except (TypeError, ValueError):
+                pass
+
+        if not self.band:
+            down = values.get("Outbound cir")
+            up = values.get("Inbound cir")
+            if down is not None and up is not None:
+                self.band = "%s/%s" % (
+                    int(float(str(down).split("(", 1)[0])),
+                    int(float(str(up).split("(", 1)[0])),
+                )
+
+        for field, canonical in (
+                ("rx_bytes", "Down bytes number(high,low)"),
+                ("tx_bytes", "Up bytes number(high,low)"),
+                ("rx_pkts", "Down packets number(high,low)"),
+                ("tx_pkts", "Up packets number(high,low)"),
+        ):
+            if getattr(self, field, 0) in (None, 0):
+                number = counter(values.get(canonical))
+                if number is not None:
+                    setattr(self, field, number)
+
+        # Realtime i limity korzystaja z istniejacego parsera modelu.
+        apply_params = getattr(self, "apply_huawei_params", None)
+        if callable(apply_params):
+            apply_params(values)
+
+        if self.collected_at is None:
+            self.collected_at = time.time()
+        return self
+
     # ------------------------------------------------------------- router
     def apply_huawei_params(self, params, kbyte_bytes=KILOBYTE_BYTES):
         """Uzupelnia SID, grupe, limit czasu i realtime z display access-user."""
@@ -756,11 +912,14 @@ class ClientPPPoE:
     @classmethod
     def from_dict(cls, data):
         known = set(cls.__dataclass_fields__)
-        return cls(**{
+        obj = cls(**{
             key: value
             for key, value in (data or {}).items()
             if key in known
         })
+        return obj.backfill_from_raw()
+
+
 
     def short(self):
         return "%s@%s band=%s src=%s" % (
