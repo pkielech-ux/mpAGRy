@@ -232,7 +232,7 @@ def _is_section_header(text):
 #    parse_cid_table, parse_pppoe_brief,
 #)
 
-from .router import RouterPool, normalize_huawei_interface, parse_cid_table, parse_pppoe_brief
+from .router import Router, RouterPool, normalize_huawei_interface, parse_cid_table, parse_pppoe_brief
 
 
 from .netnorm import AccessUsers
