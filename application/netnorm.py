@@ -23,29 +23,6 @@ def clean_ip4(value: Any) -> str | None:
         return None
 
 
-"""Re-export helperów sieciowych dla starszych modułów."""
-from .client import (
-    clean_ip4,
-    extract_session_id,
-    first_int,
-    hms_to_seconds,
-    human_bytes,
-    human_duration,
-    human_duration_long,
-    iface_vlan,
-    kbyte_per_min_to_kbps,
-    norm_mac,
-    norm_prefix,
-    parse_bytes_value,
-)
-
-__all__ = [
-    "clean_ip4", "extract_session_id", "first_int", "hms_to_seconds",
-    "human_bytes", "human_duration", "human_duration_long", "iface_vlan",
-    "kbyte_per_min_to_kbps", "norm_mac", "norm_prefix", "parse_bytes_value",
-]
-
-
 def norm6(value: Any, released_to_none=True, zero_to_64=True) -> str | None:
     """Sieć IPv6 w postaci kanonicznej.
 
