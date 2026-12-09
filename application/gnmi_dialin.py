@@ -391,28 +391,45 @@ class TelemetryStore:
             return list(bucket.values())
 
     def users(self, router, require_pppoe=True):
+        """Zwraca AccessUsers zawierajace PPPoE i IPOE."""
+        from .client import normalize_access_type
+
         rows = self._live(router)
         result = TelemetryAccessUsers("gnmi", router)
-        known_type = any(params.get("User access type") for params, _, _ in rows)
+
+        known_type = any(
+            normalize_access_type(params.get("User access type"))
+            for params, _, _ in rows
+        )
+
         for params, _, _ in rows:
+            access_type = normalize_access_type(
+                params.get("User access type")
+            )
+
             if require_pppoe and known_type:
-                access_type = str(params.get("User access type") or "").lower()
-                if access_type and "pppoe" not in access_type:
+                if access_type not in ("pppoe", "ipoe"):
                     continue
+
             name = str(params.get("User name") or "").strip().lower()
             if not name:
                 continue
+
             if name in result:
                 result.duplicates.setdefault(name, []).append(params)
             else:
                 result[name] = params
+
         meta = self._meta.get(router) or {}
         result.updated_at = meta.get("last_ingest")
         result.notifications = meta.get("notifications") or 0
+
         if not result.updated_at:
             seen = [seen for _, seen, _ in rows]
             result.updated_at = max(seen) if seen else None
+
         return result
+
 
     def param_list(self, router, require_pppoe=True):
         return self.users(router, require_pppoe).param_list()

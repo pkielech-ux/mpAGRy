@@ -151,6 +151,28 @@ for _canonical, _names in RAW_ALIASES.items():
         _ALIAS_LOOKUP[re.sub(r"[^a-z0-9]", "", str(_name).lower())] = _canonical
 
 
+def normalize_access_type(value):
+    """Zwraca 'pppoe', 'ipoe' albo None dla nieznanego typu dostępu."""
+    if value is None:
+        return None
+
+    text = str(value).strip().lower()
+    text = re.sub(r"[\s_+]+", "-", text)
+
+    if text in (
+        "pppoe", "ppp", "pppoe-plus", "pppoeplus", "pppoe+",
+        "pppoe-user", "pppoe-client",
+    ):
+        return "pppoe"
+
+    if text in (
+        "ipoe", "ipo", "dhcp", "dhcpv4", "dhcpv6",
+        "ipoe-dhcp", "ipoe-client", "ipoe-user",
+    ):
+        return "ipoe"
+
+    return None
+
 def human_duration(seconds):
     if seconds is None:
         return None
@@ -510,6 +532,7 @@ class ClientPPPoE:
     mac: str = ""
     iface: str = ""
     user_group: str | None = None
+    access_type: str = "pppoe"
 
     band: str | None = None
     state: str | None = None
@@ -547,9 +570,16 @@ class ClientPPPoE:
 
     def backfill_from_raw(self):
         """Uzupelnia brakujace pola z RAW; nie nadpisuje poprawnych danych."""
+
         params = _raw_params(self.raw)
         if not params:
             return self
+
+        access_type = normalize_access_type(
+            params.get("User access type")
+        )
+        if access_type:
+            self.access_type = access_type
 
         sid = extract_session_id(params)
         if sid and not self.session_id:

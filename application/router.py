@@ -39,7 +39,7 @@ PROMPT_NAME_RE = re.compile(r"[<\[][~\*]?([^\r\n<>\[\]]+)[>\]]\s*$")
 MORE_RE = re.compile(r"-+\s*More\s*-+", re.I)
 SEPARATOR_RE = re.compile(r"^\s*-{5,}\s*$")
 PROMPT_LINE_RE = re.compile(r"^[<\[][^<>\[\]]+[>\]]")
-SAFE_USERNAME_RE = re.compile(r"^[\w.@\-+]+$")
+SAFE_USERNAME_RE = re.compile(r"^[\w.@\-+:]+$")
 SUFFIX_RE = re.compile(r"\([^()]*\)\s*$")
 COUNTER_RE = re.compile(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 DIGITS_RE = re.compile(r"^\s*(\d+)")
@@ -623,33 +623,65 @@ class Router:
         return users
 
     def _collect_cids_list(self):
+        """Zwraca CID i interfejsy z brief PPPoE oraz brief DHCP."""
         if self.cid_source != "summary":
-            raw = self.send_command("display access-user user-type pppoe")
-            cids, ifaces, total = parse_pppoe_brief(raw)
-            if cids:
+            all_cids = []
+            all_ifaces = []
+            all_totals = []
+
+            for user_type in ("pppoe", "dhcp"):
+                raw = self.send_command(
+                    "display access-user user-type %s" % user_type
+                )
+                cids, ifaces, total = parse_pppoe_brief(raw)
+
+                all_cids.extend(cids)
+                all_ifaces.extend(ifaces)
+                if total is not None:
+                    all_totals.append(total)
+
                 self.logger.display(
                     "2v",
-                    "brief PPPoE: %d CID, %d interfejsow (Total=%s)"
-                    % (len(cids), len(ifaces), total or len(cids)),
+                    "brief %s: %d CID, %d interfejsow (Total=%s)"
+                    % (
+                        user_type,
+                        len(cids),
+                        len(ifaces),
+                        total if total is not None else len(cids),
+                    ),
                     self.name,
                 )
-                return cids, ifaces
+
+            unique_cids = sorted(set(all_cids))
+            unique_ifaces = sorted(set(all_ifaces))
+
+            if unique_cids:
+                return unique_cids, unique_ifaces
 
         raw = self.send_command("display access-user")
         cids = parse_cid_table(raw)
-        self.logger.display("2v", "CID table (summary): %d ID" % len(cids),
-                            self.name)
+        self.logger.display(
+            "2v",
+            "CID table (summary): %d ID" % len(cids),
+            self.name,
+        )
         return cids, []
 
     def _merge_user(self, target, name, params):
+        from .client import normalize_access_type
+
         if self.cid_filter_type:
-            access_type = str(params.get("User access type") or "").lower()
-            if access_type and self.cid_filter_type not in access_type:
+            expected = normalize_access_type(self.cid_filter_type)
+            actual = normalize_access_type(params.get("User access type"))
+
+            if expected and actual != expected:
                 return
+
         if name in target:
             target.duplicates.setdefault(name, []).append(params)
         else:
             target[name] = params
+
 
     def _run_queue_workers(self, commands, total_label):
         combined = AccessUsers()
@@ -787,20 +819,39 @@ class Router:
                 raise ValueError(
                     "Niedozwolone znaki w nazwie uzytkownika: %r" % username
                 )
-            command = (
-                "display access-user user-type pppoe username %s verbose nop"
-                % username
-            )
-            return parse_access_users(self.send_command(command))
+
+            merged = AccessUsers()
+
+            for user_type in ("pppoe", "dhcp"):
+                command = (
+                        "display access-user user-type %s username %s verbose nop"
+                        % (user_type, username)
+                )
+                parsed = parse_access_users(
+                    self.send_command(command)
+                )
+
+                for name, params in parsed.items():
+                    self._merge_user(merged, name, params)
+
+                for name, duplicates in parsed.duplicates.items():
+                    for params in duplicates:
+                        self._merge_user(merged, name, params)
+
+            return merged
 
         mode = str(self.ssh_fetch_mode or "interface").lower()
         if mode == "cid":
             return self._fetch_cids_chunked()
         if mode == "interface":
             return self._fetch_interfaces_chunked()
+
         return parse_access_users(
-            self.send_command("display access-user user-type pppoe verbose nop")
+            self.send_command(
+                "display access-user user-type pppoe verbose nop"
+            )
         )
+
 
     def to_pppoe_clients(self, users, client_cls=ClientPPPoE, ip6_network=None):
         ip6_network = ip6_network or norm_prefix
@@ -825,11 +876,21 @@ class Router:
             if not ip:
                 continue
 
-            access_type = str(
-                params.get("User access type") or ""
-            ).lower()
-            if access_type and "pppoe" not in access_type:
+            from .client import normalize_access_type
+
+            access_type = normalize_access_type(
+                params.get("User access type")
+            )
+            if access_type not in ("pppoe", "ipoe"):
                 continue
+
+            # IP klienta moze byc puste w czesci rekordow (np. placeholder).
+            if not ip:
+                continue
+
+            tmp = client_cls()
+            tmp.access_type = access_type
+
 
             tmp = client_cls()
             tmp.iface = str(
