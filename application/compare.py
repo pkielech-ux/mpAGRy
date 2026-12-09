@@ -1,11 +1,11 @@
 """Porownanie stanu PPPoE: router/telemetria (actual) <-> baza (desired).
 
 Reguly:
-  * band                   -> CoA (rowniez zablokowanie i odblokowanie klienta)
-  * IPv4/IPv6/IPv6-PD/user -> Disconnect
-  * pusty IPv6 lub /0      -> nie jest traktowany jak inna adresacja i NIE wywoluje
-                             rozłączenia; pozostale pola nadal sa porownywane
-  * brak IPv6 po jednej ze stron -> pomijamy tylko to pole, nigdy cala sesje
+ * band -> CoA (rowniez zablokowanie i odblokowanie klienta)
+ * IPv4/IPv6/IPv6-PD/user -> Disconnect
+ * pusty IPv6 lub /0 -> nie jest traktowany jak inna adresacja i NIE wywoluje
+   rozlaczenia; pozostale pola nadal sa porownywane
+ * brak IPv6 po jednej ze stron -> pomijamy tylko to pole, nigdy cala sesje
 
 Dane techniczne (timestamps, liczniki, RAW, grupy routerow, nazwy zrodel)
 nie biora udzialu w porownaniu.
@@ -50,7 +50,10 @@ class Action:
 
     def __repr__(self):
         return "<Action %s %s@%s (%s)>" % (
-            self.kind, self.username, self.ip, self.reason,
+            self.kind,
+            self.username,
+            self.ip,
+            self.reason,
         )
 
 
@@ -138,18 +141,21 @@ class Comparator:
         self.guard_ratio = float(guard.get("max_ratio", 0.30))
 
         self.block_profiles = {
-            self._norm_band(v)
-            for v in (cfg.get("block_profiles") or ["64/64", "32/32"])
+            self._norm_band(value)
+            for value in (
+                cfg.get("block_profiles") or ["64/64", "32/32"]
+            )
         }
 
-    # ------------------------------------------------------------------ normy
     @staticmethod
     def _deepdiff():
         try:
             from deepdiff import DeepDiff
             return DeepDiff
         except ImportError as exc:
-            raise RuntimeError("brak deepdiff: pip install deepdiff") from exc
+            raise RuntimeError(
+                "brak deepdiff: pip install deepdiff"
+            ) from exc
 
     @staticmethod
     def _text(value):
@@ -175,6 +181,7 @@ class Comparator:
             return None
         if text in ("::", "::/0"):
             return None
+
         try:
             network = ipaddress.IPv6Network(text, strict=False)
         except ValueError:
@@ -190,7 +197,10 @@ class Comparator:
             return None
         try:
             down, up = text.split("/", 1)
-            return "%s/%s" % (int(float(down)), int(float(up)))
+            return "%s/%s" % (
+                int(float(down)),
+                int(float(up)),
+            )
         except (TypeError, ValueError):
             return text
 
@@ -208,6 +218,7 @@ class Comparator:
             value = getattr(client, name, None)
             if value:
                 return str(value)
+
         raw = getattr(client, "raw", {}) or {}
         if isinstance(raw, dict):
             for name in (
@@ -226,16 +237,26 @@ class Comparator:
             "username": str(
                 getattr(client, "username", "") or ""
             ).strip().lower(),
-            "pppoe_ip": self._norm4(getattr(client, "pppoe_ip", None)),
-            "pppoe_ip6": self._norm6(getattr(client, "pppoe_ip6", None)),
-            "pppoe_ip6_dp": self._norm6(getattr(client, "pppoe_ip6_dp", None)),
-            "band": self._norm_band(getattr(client, "band", None)),
+            "pppoe_ip": self._norm4(
+                getattr(client, "pppoe_ip", None)
+            ),
+            "pppoe_ip6": self._norm6(
+                getattr(client, "pppoe_ip6", None)
+            ),
+            "pppoe_ip6_dp": self._norm6(
+                getattr(client, "pppoe_ip6_dp", None)
+            ),
+            "band": self._norm_band(
+                getattr(client, "band", None)
+            ),
         }
 
     def _canonical(self, clients):
         result = {}
         for key, client in (clients or {}).items():
-            ip = self._norm4(getattr(client, "pppoe_ip", None) or key)
+            ip = self._norm4(
+                getattr(client, "pppoe_ip", None) or key
+            )
             if ip:
                 result[ip] = client
         return result
@@ -251,7 +272,6 @@ class Comparator:
                 result.setdefault(login, []).append(ip)
         return result
 
-    # ------------------------------------------------------------------ compare
     def compare(self, actual, desired, allow_missing=True):
         diff = Diff()
         diff.orphan_policy = self.orphan_policy
@@ -273,11 +293,16 @@ class Comparator:
             new_ips = desired_logins[login]
             if len(old_ips) != 1 or len(new_ips) != 1:
                 continue
+
             old_ip, new_ip = old_ips[0], new_ips[0]
             if old_ip == new_ip:
                 continue
             if old_ip in actual_left and new_ip in desired_left:
-                moved.append((old_ip, actual[old_ip], desired[new_ip]))
+                moved.append((
+                    old_ip,
+                    actual[old_ip],
+                    desired[new_ip],
+                ))
                 actual_left.remove(old_ip)
                 desired_left.remove(new_ip)
 
@@ -337,14 +362,21 @@ class Comparator:
             })
 
         # Disconnect wygrywa z CoA dla tego samego IP.
-        disconnected = {a.ip for a in diff.actions if a.kind == "disconnect"}
+        disconnected = {
+            action.ip
+            for action in diff.actions
+            if action.kind == "disconnect"
+        }
         diff.actions = [
-            a for a in diff.actions
-            if not (a.kind == "coa" and a.ip in disconnected)
+            action
+            for action in diff.actions
+            if not (
+                action.kind == "coa"
+                and action.ip in disconnected
+            )
         ]
         return diff
 
-    # ------------------------------------------------------------------ para
     def _compare_pair(self, ip, old, new, diff):
         left = self._business(old)
         right = self._business(new)
@@ -353,14 +385,28 @@ class Comparator:
             left.pop("band", None)
             right.pop("band", None)
 
-        dd = self._deepdiff()(left, right, ignore_order=True)
+        deepdiff = self._deepdiff()
+        changes = deepdiff(left, right, ignore_order=True)
+
         raw_changes = {}
-        raw_changes.update(dd.get("values_changed") or {})
-        raw_changes.update(dd.get("type_changes") or {})
-        for path, value in (dd.get("dictionary_item_added") or {}).items():
-            raw_changes[path] = {"old_value": None, "new_value": value}
-        for path, value in (dd.get("dictionary_item_removed") or {}).items():
-            raw_changes[path] = {"old_value": value, "new_value": None}
+        raw_changes.update(changes.get("values_changed") or {})
+        raw_changes.update(changes.get("type_changes") or {})
+
+        for path, value in (
+            changes.get("dictionary_item_added") or {}
+        ).items():
+            raw_changes[path] = {
+                "old_value": None,
+                "new_value": value,
+            }
+
+        for path, value in (
+            changes.get("dictionary_item_removed") or {}
+        ).items():
+            raw_changes[path] = {
+                "old_value": value,
+                "new_value": None,
+            }
 
         fields = set()
         for path in raw_changes:
@@ -388,10 +434,17 @@ class Comparator:
         for name in ("pppoe_ip6", "pppoe_ip6_dp"):
             if name not in fields or name not in self.reconnect_on:
                 continue
+
             old_value = left[name]
             new_value = right[name]
             if old_value and new_value and old_value != new_value:
-                self._disconnect(old, new, ip, "zmiana %s" % name, diff)
+                self._disconnect(
+                    old,
+                    new,
+                    ip,
+                    "zmiana %s" % name,
+                    diff,
+                )
                 return
 
         if (
@@ -454,7 +507,8 @@ class Comparator:
                 "ip": ip,
                 "username": getattr(new, "username", ""),
                 "reason": "young session (%ss < %ss)" % (
-                    uptime, self.min_uptime,
+                    uptime,
+                    self.min_uptime,
                 ),
             })
             return
@@ -469,4 +523,3 @@ class Comparator:
             old=self._business(old),
             new=self._business(new),
         ))
-
