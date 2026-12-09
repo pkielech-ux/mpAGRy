@@ -568,75 +568,288 @@ class ClientPPPoE:
     collected_at: float | None = None
     seen_at: float | None = None
 
+    # def backfill_from_raw(self):
+    #     """Uzupelnia brakujace pola z RAW; nie nadpisuje poprawnych danych."""
+    #
+    #     params = _raw_params(self.raw)
+    #     if not params:
+    #         return self
+    #
+    #     access_type = normalize_access_type(
+    #         params.get("User access type")
+    #     )
+    #     if access_type:
+    #         self.access_type = access_type
+    #
+    #     sid = extract_session_id(params)
+    #     if sid and not self.session_id:
+    #         self.session_id = sid
+    #
+    #     if not self.username and params.get("User name"):
+    #         self.username = str(params["User name"]).strip().lower()
+    #
+    #     if not self.iface and params.get("User access interface"):
+    #         self.iface = str(params["User access interface"]).strip().lower()
+    #
+    #     if not self.user_group and params.get("User-Group"):
+    #         self.user_group = clean_value(params["User-Group"])
+    #
+    #     if not self.mac:
+    #         mac = params.get("Calling-station-id") or params.get("User MAC")
+    #         if mac:
+    #             self.mac = re.sub(r"[^0-9a-f]", "", str(mac).lower())
+    #
+    #     if self.uptime is None and params.get("Online time (h:min:sec)"):
+    #         self.uptime = _hms_to_seconds(params["Online time (h:min:sec)"])
+    #
+    #     if not self.band:
+    #         down = first_int(params.get("Outbound cir"))
+    #         up = first_int(params.get("Inbound cir"))
+    #         if down is not None and up is not None:
+    #             self.band = "%s/%s" % (down, up)
+    #
+    #     if not self.rx_bytes:
+    #         self.rx_bytes = (
+    #             parse_bytes_value(params.get("Down bytes number(high,low)"))
+    #             + parse_bytes_value(params.get("IPV6 Down bytes number(high,low)"))
+    #         )
+    #
+    #     if not self.tx_bytes:
+    #         self.tx_bytes = (
+    #             parse_bytes_value(params.get("Up bytes number(high,low)"))
+    #             + parse_bytes_value(params.get("IPV6 Up bytes number(high,low)"))
+    #         )
+    #
+    #     if not self.rx_pkts:
+    #         self.rx_pkts = (
+    #             parse_bytes_value(params.get("Down packets number(high,low)"))
+    #             + parse_bytes_value(params.get("IPV6 Down packets number(high,low)"))
+    #         )
+    #
+    #     if not self.tx_pkts:
+    #         self.tx_pkts = (
+    #             parse_bytes_value(params.get("Up packets number(high,low)"))
+    #             + parse_bytes_value(params.get("IPV6 Up packets number(high,low)"))
+    #         )
+    #
+    #     if not self.pppoe_ip6:
+    #         self.pppoe_ip6 = norm_prefix(params.get("User IPv6 NDRA Prefix"))
+    #
+    #     if not self.pppoe_ip6_dp:
+    #         self.pppoe_ip6_dp = norm_prefix(params.get("User IPv6 PD Prefix"))
+    #
+    #     if self.state in (None, ""):
+    #         state = str(params.get("State") or "").strip().lower()
+    #         self.state = (
+    #             "active"
+    #             if state in ("used", "active", "up", "")
+    #             else state
+    #         )
+    #
+    #     if self.started is None:
+    #         self.started = self.band != "64/64"
+    #
+    #     self.apply_huawei_params(params)
+    #
+    #     if self.collected_at is None:
+    #         self.collected_at = self.raw.get("_collected_at")
+    #     return self
+
     def backfill_from_raw(self):
-        """Uzupelnia brakujace pola z RAW; nie nadpisuje poprawnych danych."""
+        """Uzupełnia klienta z RAW: gNMI (gnmic) oraz SSH display access-user.
 
-        params = _raw_params(self.raw)
-        if not params:
-            return self
+        Obsługuje:
+          * pełne drzewo YANG gNMI (zagnieżdżone dict-y),
+          * klucze kanoniczne z to_params(),
+          * klucze typu 'raw/sciezka/do/pola',
+          * liczniki '(high,low)', {'high':..,'low':..} oraz tekstowe jednostki.
 
-        access_type = normalize_access_type(
-            params.get("User access type")
-        )
-        if access_type:
-            self.access_type = access_type
+        Kierunki:
+          RX = Down bytes (do klienta / download)
+          TX = Up bytes (od klienta / upload)
+        """
+        import re
+        import time
 
-        sid = extract_session_id(params)
-        if sid and not self.session_id:
-            self.session_id = sid
+        raw = self.raw if isinstance(self.raw, dict) else {}
+
+        def norm(name):
+            return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+        params = {}
+
+        def put(canonical, value):
+            if value not in (None, "", "-"):
+                # Wartości kanoniczne z to_params() mają pierwszeństwo.
+                params.setdefault(canonical, value)
+
+        def walk(node):
+            if not isinstance(node, dict):
+                return
+            for key, value in node.items():
+                if isinstance(value, dict):
+                    walk(value)
+                else:
+                    put(norm(str(key).rsplit("/", 1)[-1]), value)
+
+        # Najpierw klucze zwykłe, potem zagnieżdżone drzewo YANG.
+        for key, value in raw.items():
+            if isinstance(value, dict):
+                walk(value)
+            else:
+                put(norm(str(key).rsplit("/", 1)[-1]), value)
+
+        # Mapowanie pól gNMI na nazwy używane przez resztę modelu.
+        aliases = {
+            "accessindex": "User access index",
+            "userindex": "User access index",
+            "accessusername": "User name",
+            "username": "User name",
+            "accessipaddress": "User IP address",
+            "useripaddress": "User IP address",
+            "accessinterface": "User access interface",
+            "useraccessinterface": "User access interface",
+            "accessmacaddress": "User MAC",
+            "usermac": "User MAC",
+            "clngstaid": "Calling-station-id",
+            "callingstationid": "Calling-station-id",
+            "accesstype": "User access type",
+            "useraccesstype": "User access type",
+            "ipv6llaaddrprefix": "User IPv6 NDRA Prefix",
+            "ipv6ndraprefix": "User IPv6 NDRA Prefix",
+            "ipv6pdaddrprefix": "User IPv6 PD Prefix",
+            "ipv6pdprefix": "User IPv6 PD Prefix",
+            "usrgrpname": "User-Group",
+            "usergroup": "User-Group",
+            "carcir": "Inbound cir",
+            "inboundcir": "Inbound cir",
+            "sqcir": "Outbound cir",
+            "outboundcir": "Outbound cir",
+            "carpir": "Inbound pir",
+            "sqpir": "Outbound pir",
+            "acctsessionid": "Accounting session ID",
+            "accountingsessionid": "Accounting session ID",
+            "acctstate": "Accounting state",
+            "acconlinetime": "Online time (h:min:sec)",
+            "onlinetime": "Online time (h:min:sec)",
+            "accstarttime": "Access start time",
+            "accessstarttime": "Access start time",
+            "acctstarttime": "Accounting start time",
+            "timlimt": "Session time limit",
+            "timremain": "Time remained(s)",
+            "natipaddr": "NAT IP address",
+            "natstartport": "NATStartPort",
+            "natendport": "NATEndPort",
+            "gatewayaddr": "User gateway address",
+            "dnsaddr": "User Primary-DNS",
+            "dnssecaddr": "User Secondary-DNS",
+            "rdstemplatename": "RADIUS-server-template",
+
+            # realtime speed
+            "ip4acctupflw": "Ipv4 Realtime speed inbound",
+            "ip4acctdnflw": "Ipv4 Realtime speed outbound",
+            "ip6acctupflw": "Ipv6 Realtime speed inbound",
+            "ip6acctdnflw": "Ipv6 Realtime speed outbound",
+
+            # IPv4 counters
+            "ip4flwupstbyt": "Up bytes number(high,low)",
+            "ip4flwdnstbyt": "Down bytes number(high,low)",
+            "ip4flwupstpkt": "Up packets number(high,low)",
+            "ip4flwdnstpkt": "Down packets number(high,low)",
+
+            # IPv6 counters
+            "ip6flwupstbyt": "IPV6 Up bytes number(high,low)",
+            "ip6flwdnstbyt": "IPV6 Down bytes number(high,low)",
+            "ip6flwupstpkt": "IPV6 Up packets number(high,low)",
+            "ip6flwdnstpkt": "IPV6 Down packets number(high,low)",
+        }
+
+        for source, canonical in aliases.items():
+            if source in params:
+                put(canonical, params[source])
+
+        # Identyfikacja sesji i adresów.
+        if not self.session_id:
+            self.session_id = (
+                    extract_session_id(params)
+                    or clean_value(raw.get("_session_id"))
+            )
 
         if not self.username and params.get("User name"):
             self.username = str(params["User name"]).strip().lower()
 
+        if not self.pppoe_ip:
+            self.pppoe_ip = clean_ip4(params.get("User IP address")) or ""
+
         if not self.iface and params.get("User access interface"):
             self.iface = str(params["User access interface"]).strip().lower()
-
-        if not self.user_group and params.get("User-Group"):
-            self.user_group = clean_value(params["User-Group"])
 
         if not self.mac:
             mac = params.get("Calling-station-id") or params.get("User MAC")
             if mac:
                 self.mac = re.sub(r"[^0-9a-f]", "", str(mac).lower())
 
-        if self.uptime is None and params.get("Online time (h:min:sec)"):
-            self.uptime = _hms_to_seconds(params["Online time (h:min:sec)"])
+        if not self.user_group:
+            group = clean_value(
+                params.get("User-Group") or params.get("usr-grp-name")
+            )
+            if group:
+                self.user_group = group
 
+        if not self.pppoe_ip6:
+            self.pppoe_ip6 = norm_prefix(
+                params.get("User IPv6 NDRA Prefix")
+            )
+
+        if not self.pppoe_ip6_dp:
+            self.pppoe_ip6_dp = norm_prefix(
+                params.get("User IPv6 PD Prefix")
+            )
+
+        # Band i uptime.
         if not self.band:
             down = first_int(params.get("Outbound cir"))
             up = first_int(params.get("Inbound cir"))
             if down is not None and up is not None:
                 self.band = "%s/%s" % (down, up)
 
+        if self.uptime is None:
+            self.uptime = _hms_to_seconds(
+                params.get("Online time (h:min:sec)")
+            )
+
+        # Liczniki: RX=down, TX=up, IPv4 + IPv6 niezależnie.
         if not self.rx_bytes:
             self.rx_bytes = (
-                parse_bytes_value(params.get("Down bytes number(high,low)"))
-                + parse_bytes_value(params.get("IPV6 Down bytes number(high,low)"))
+                    parse_bytes_value(params.get("Down bytes number(high,low)"))
+                    + parse_bytes_value(
+                params.get("IPV6 Down bytes number(high,low)")
+            )
             )
 
         if not self.tx_bytes:
             self.tx_bytes = (
-                parse_bytes_value(params.get("Up bytes number(high,low)"))
-                + parse_bytes_value(params.get("IPV6 Up bytes number(high,low)"))
+                    parse_bytes_value(params.get("Up bytes number(high,low)"))
+                    + parse_bytes_value(
+                params.get("IPV6 Up bytes number(high,low)")
+            )
             )
 
         if not self.rx_pkts:
             self.rx_pkts = (
-                parse_bytes_value(params.get("Down packets number(high,low)"))
-                + parse_bytes_value(params.get("IPV6 Down packets number(high,low)"))
+                    parse_bytes_value(params.get("Down packets number(high,low)"))
+                    + parse_bytes_value(
+                params.get("IPV6 Down packets number(high,low)")
+            )
             )
 
         if not self.tx_pkts:
             self.tx_pkts = (
-                parse_bytes_value(params.get("Up packets number(high,low)"))
-                + parse_bytes_value(params.get("IPV6 Up packets number(high,low)"))
+                    parse_bytes_value(params.get("Up packets number(high,low)"))
+                    + parse_bytes_value(
+                params.get("IPV6 Up packets number(high,low)")
             )
-
-        if not self.pppoe_ip6:
-            self.pppoe_ip6 = norm_prefix(params.get("User IPv6 NDRA Prefix"))
-
-        if not self.pppoe_ip6_dp:
-            self.pppoe_ip6_dp = norm_prefix(params.get("User IPv6 PD Prefix"))
+            )
 
         if self.state in (None, ""):
             state = str(params.get("State") or "").strip().lower()
@@ -649,11 +862,15 @@ class ClientPPPoE:
         if self.started is None:
             self.started = self.band != "64/64"
 
+        # To ustawia m.in. rates:
+        # ipv4_inbound/outbound oraz ipv6_inbound/outbound [kbps].
         self.apply_huawei_params(params)
 
         if self.collected_at is None:
-            self.collected_at = self.raw.get("_collected_at")
+            self.collected_at = raw.get("_collected_at") or time.time()
+
         return self
+
 
     def apply_huawei_params(self, params, kbyte_bytes=KILOBYTE_BYTES):
         if not params:
