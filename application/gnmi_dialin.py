@@ -191,11 +191,105 @@ GNMI_LEAF_MAP = {
 }
 
 
+def is_user_node(node):
+    """Rozpoznaje pelny access-table, zachowujac wszystkie sekcje usera."""
+    if not isinstance(node, dict):
+        return False
+
+    # Pelny access-table. Zwracamy True od razu, zeby ekstrakcja nie schodzila
+    # tylko do access-user-basic-info.
+    basic = node.get("access-user-basic-info")
+    if isinstance(basic, dict):
+        username = (
+            basic.get("access-user-name")
+            or basic.get("user-name")
+            or basic.get("username")
+        )
+        if username:
+            return True
+
+    # Fallback dla pojedynczych, prostych rekordow.
+    keys = {str(key).lower() for key in node}
+    has_name = bool(keys & {
+        "user-name", "username", "access-user-name", "login",
+    })
+    has_identity = bool(keys & {
+        "access-index", "user-index", "userindex", "index", "cid",
+        "access-ipaddress", "ip-address", "ipaddress",
+        "user-ip-address", "framed-ip-address", "ip",
+    })
+    return has_name and has_identity
+
+
 def to_params(node):
+    if not isinstance(node, dict):
+        return {}
+
+        # extract_from_gnmic() moze zwrocic opakowanie access-table zamiast
+        # samego rekordu usera. Odwijamy je przed jakakolwiek konwersja.
+    if "access-user-basic-info" not in node:
+        queue = [node]
+        visited = set()
+
+        while queue:
+            current = queue.pop(0)
+            if not isinstance(current, dict):
+                continue
+
+            marker = id(current)
+            if marker in visited:
+                continue
+            visited.add(marker)
+
+            if "access-user-basic-info" in current:
+                node = current
+                break
+
+            for value in current.values():
+                if isinstance(value, dict):
+                    queue.append(value)
+
+    params = {}
+    nat_start = None
+    nat_end = None
+
     if not isinstance(node, dict):
         return {}
     params = {}
     nat_start = nat_end = None
+    # Liczniki odczytujemy bezposrednio z galezi flow-statistic-info.
+    # Nie przechodza przez aliasy ani przez spłaszczanie YANG.
+    direct_counters = {
+        "ip4-flw-up-st-byt": "Up bytes number(high,low)",
+        "ip4-flw-dn-st-byt": "Down bytes number(high,low)",
+        "ip4-flw-up-st-pkt": "Up packets number(high,low)",
+        "ip4-flw-dn-st-pkt": "Down packets number(high,low)",
+        "ip6-flw-up-st-byt": "IPV6 Up bytes number(high,low)",
+        "ip6-flw-dn-st-byt": "IPV6 Down bytes number(high,low)",
+        "ip6-flw-up-st-pkt": "IPV6 Up packets number(high,low)",
+        "ip6-flw-dn-st-pkt": "IPV6 Down packets number(high,low)",
+    }
+
+    flow = node.get("access-user-flow-statistic-info") or {}
+
+    for leaf, canonical in direct_counters.items():
+        value = flow.get(leaf)
+
+        # Wariant bez zlozenia hi/lo: liście '-hi' i '-lo' osobno.
+        if value is None:
+            high = flow.get(leaf + "-hi")
+            low = flow.get(leaf + "-lo")
+            if high is not None or low is not None:
+                value = {
+                    "high": high or 0,
+                    "low": low or 0,
+                }
+
+        if value is not None:
+            number = _counter_value(value)
+            if number is not None:
+                params[canonical] = number
+
 
     for path_keys, leaf, value in flatten_leaves(node):
         # Jawne mapowanie nazw z gNMI przed aliasami.
