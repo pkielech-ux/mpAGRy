@@ -971,6 +971,21 @@ class Router:
                         "e3", "apply_huawei_params: %s" % exc,
                         self.name,
                     )
+            apply = getattr(tmp, "apply_huawei_params", None)
+            if callable(apply):
+                try:
+                    apply(params)
+                except Exception as exc:
+                    self.logger.display(
+                        "e3", "apply_huawei_params: %s" % exc,
+                        self.name,
+                    )
+
+            # Po zapisaniu RAW normalizujemy klienta takze przy budowie
+            # nowego obiektu, a nie tylko przy odtwarzaniu go z cache.
+            backfill = getattr(tmp, "backfill_from_raw", None)
+            if callable(backfill):
+                backfill()
 
             clients[ip] = tmp
         return clients

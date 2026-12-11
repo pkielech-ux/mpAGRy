@@ -552,8 +552,11 @@ def _client_from_params(params, ip, client_cls, ip6_network, router_name, src,
             apply(params)
         except Exception:
             pass
-    return tmp
+    backfill = getattr(tmp, "backfill_from_raw", None)
+    if callable(backfill):
+        backfill()
 
+    return tmp
 class AccessCollector:
     def __init__(self, router, client_cls=ClientPPPoE, ip6_network=None,
                  mode="interface", logger=None,
