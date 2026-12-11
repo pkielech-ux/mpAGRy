@@ -170,6 +170,26 @@ def flatten_leaves(node, path=()):
         else:
             yield path + (name,), name, value
 
+GNMI_LEAF_MAP = {
+    # IPv4: liczniki bajtow i pakietow
+    "ip4flwupstbyt": "Up bytes number(high,low)",
+    "ip4flwdnstbyt": "Down bytes number(high,low)",
+    "ip4flwupstpkt": "Up packets number(high,low)",
+    "ip4flwdnstpkt": "Down packets number(high,low)",
+
+    # IPv6: liczniki bajtow i pakietow
+    "ip6flwupstbyt": "IPV6 Up bytes number(high,low)",
+    "ip6flwdnstbyt": "IPV6 Down bytes number(high,low)",
+    "ip6flwupstpkt": "IPV6 Up packets number(high,low)",
+    "ip6flwdnstpkt": "IPV6 Down packets number(high,low)",
+
+    # Realtime: inbound=upload, outbound=download
+    "ip4acctupflw": "Ipv4 Realtime speed inbound",
+    "ip4acctdnflw": "Ipv4 Realtime speed outbound",
+    "ip6acctupflw": "Ipv6 Realtime speed inbound",
+    "ip6acctdnflw": "Ipv6 Realtime speed outbound",
+}
+
 
 def to_params(node):
     if not isinstance(node, dict):
@@ -178,10 +198,12 @@ def to_params(node):
     nat_start = nat_end = None
 
     for path_keys, leaf, value in flatten_leaves(node):
-        canonical = _canonical(leaf, path_keys)
+        # Jawne mapowanie nazw z gNMI przed aliasami.
+        canonical = GNMI_LEAF_MAP.get(norm_key(leaf))
+        if canonical is None:
+            canonical = _canonical(leaf, path_keys)
 
-        # Liczniki musza byc przetworzone PRZD _scalar().
-        # _scalar(dict) zwraca None i wczesniej odrzucalo caly licznik.
+        # Liczniki przed _scalar(): dict high/low nie moze zostac odrzucony.
         if canonical in COUNTER_FIELDS:
             number = _counter_value(value)
             if number is not None:
