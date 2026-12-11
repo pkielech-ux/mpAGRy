@@ -66,10 +66,6 @@ FIELD_ALIASES = {
     "Time remained(s)": {"timremain", "timeremained", "timeremaineds"},
     "NAT IP address": {"natipaddr", "natipaddress", "natpublicaddress"},
     "NAT Port Scope(Start,End)": {"natportscope", "natportrange", "natports"},
-    "Ipv4 Realtime speed inbound": {"ip4acctupflw", "ipv4realtimespeedinbound"},
-    "Ipv4 Realtime speed outbound": {"ip4acctdnflw", "ipv4realtimespeedoutbound"},
-    "Ipv6 Realtime speed inbound": {"ip6acctupflw", "ipv6realtimespeedinbound"},
-    "Ipv6 Realtime speed outbound": {"ip6acctdnflw", "ipv6realtimespeedoutbound"},
     "Up bytes number(high,low)": {"ip4flwupstbyt", "upbytesnumberhighlow"},
     "Down bytes number(high,low)": {"ip4flwdnstbyt", "downbytesnumberhighlow"},
     "Up packets number(high,low)": {"ip4flwupstpkt", "uppacketsnumberhighlow"},
@@ -82,6 +78,22 @@ FIELD_ALIASES = {
     "User Primary-DNS": {"dnsaddr", "userprimarydns"},
     "User Secondary-DNS": {"dnssecaddr", "usersecondarydns"},
     "RADIUS-server-template": {"rdstemplatename", "radiusservertemplate"},
+    "Ipv4 Realtime speed inbound": {
+        "ipv4realtimespeedinbound", "ipv4rtspeedinbound",
+        "ip4acctupflw",
+    },
+    "Ipv4 Realtime speed outbound": {
+        "ipv4realtimespeedoutbound", "ipv4rtspeedoutbound",
+        "ip4acctdnflw",
+    },
+    "Ipv6 Realtime speed inbound": {
+        "ipv6realtimespeedinbound", "ipv6rtspeedinbound",
+        "ip6acctupflw",
+    },
+    "Ipv6 Realtime speed outbound": {
+        "ipv6realtimespeedoutbound", "ipv6rtspeedoutbound",
+        "ip6acctdnflw",
+    },
 }
 
 COUNTER_FIELDS = {
@@ -167,25 +179,31 @@ def to_params(node):
 
     for path_keys, leaf, value in flatten_leaves(node):
         canonical = _canonical(leaf, path_keys)
+
+        # Liczniki musza byc przetworzone PRZD _scalar().
+        # _scalar(dict) zwraca None i wczesniej odrzucalo caly licznik.
+        if canonical in COUNTER_FIELDS:
+            number = _counter_value(value)
+            if number is not None:
+                params[canonical] = number
+            continue
+
         scalar = _scalar(value)
         if scalar is None or scalar == "":
             continue
 
         if canonical is None:
             low = norm_key(leaf)
-            if low in ("natstartport", "natportscopestart"):
+            if low in ("natportscopestart", "natstartport"):
                 nat_start = scalar
                 continue
-            if low in ("natendport", "natportscopeend"):
+            if low in ("natportscopeend", "natendport"):
                 nat_end = scalar
                 continue
-            params.setdefault("raw/" + "/".join(path_keys + (leaf,)), scalar)
-            continue
-
-        if canonical in COUNTER_FIELDS:
-            number = _counter_value(value)
-            if number is not None:
-                params[canonical] = number
+            params.setdefault(
+                "raw/" + "/".join(path_keys + (leaf,)),
+                scalar,
+            )
             continue
 
         if canonical == "NAT Port Scope(Start,End)":
@@ -198,7 +216,9 @@ def to_params(node):
                 params[canonical] = str(scalar)
             continue
 
-        params[canonical] = scalar if isinstance(scalar, bool) else str(scalar)
+        params[canonical] = (
+            scalar if isinstance(scalar, bool) else str(scalar)
+        )
 
     if nat_start is not None or nat_end is not None:
         params["NAT Port Scope(Start,End)"] = "%s,%s" % (
