@@ -617,6 +617,40 @@ class ClientPPPoE:
                 flatten(value)
             else:
                 put(norm(str(key).rsplit("/", 1)[-1]), value)
+                # RAW z SSH zawiera juz klucze kanoniczne. Normalizacja zamienialaby
+                # je na 'downbytesnumberhighlow', ktore nie ma aliasu. Przepisujemy
+                # je bezposrednio, zeby liczniki nie byly zerowane.
+            for canonical in (
+                    "Up bytes number(high,low)",
+                    "Down bytes number(high,low)",
+                    "Up packets number(high,low)",
+                    "Down packets number(high,low)",
+                    "IPV6 Up bytes number(high,low)",
+                    "IPV6 Down bytes number(high,low)",
+                    "IPV6 Up packets number(high,low)",
+                    "IPV6 Down packets number(high,low)",
+                    "Ipv4 Realtime speed inbound",
+                    "Ipv4 Realtime speed outbound",
+                    "Ipv6 Realtime speed inbound",
+                    "Ipv6 Realtime speed outbound",
+                    "Inbound cir",
+                    "Outbound cir",
+                    "Inbound pir",
+                    "Outbound pir",
+                    "Online time (h:min:sec)",
+                    "Accounting session ID",
+                    "User name",
+                    "User IP address",
+                    "User access interface",
+                    "User IPv6 NDRA Prefix",
+                    "User IPv6 PD Prefix",
+                    "Calling-station-id",
+                    "User MAC",
+                    "User-Group",
+                    "State",
+            ):
+                if canonical in raw:
+                    put(canonical, raw[canonical])
 
         aliases = {
             "accessindex": "User access index",
