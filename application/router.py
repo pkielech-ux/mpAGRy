@@ -1288,6 +1288,45 @@ class RouterPool:
 
             try:
                 part = router.read_clients(client_cls, ip6_network)
+
+                previous_clients = self._last.get(router.name) or {}
+
+                for ip, client in part.items():
+                    previous = previous_clients.get(ip)
+                    if previous is None:
+                        continue
+
+                    previous_raw = dict(getattr(previous, "raw", {}) or {})
+                    current_raw = dict(getattr(client, "raw", {}) or {})
+                    current_raw_keys = set(current_raw)
+
+                    # Nowe wartosci maja pierwszenstwo, ale brakujace pola
+                    # sa uzupelniane z poprzedniego odczytu.
+                    client.raw = {**previous_raw, **current_raw}
+
+                    # Brak realtime w nowym odczycie nie moze kasowac starego
+                    # pomiaru. Obecnosc zera jest natomiast poprawna wartoscia.
+                    has_realtime = any(
+                        str(key).startswith((
+                            "Ipv4 Realtime speed",
+                            "Ipv6 Realtime speed",
+                            "ip4-acct-up-flw",
+                            "ip4-acct-dn-flw",
+                            "ip6-acct-up-flw",
+                            "ip6-acct-dn-flw",
+                        ))
+                        for key in current_raw_keys
+                    )
+                    if not has_realtime:
+                        client.rates = dict(
+                            getattr(previous, "rates", {}) or {}
+                        )
+
+                    # Po scaleniu RAW ponownie wyznacz liczniki i realtime.
+                    backfill = getattr(client, "backfill_from_raw", None)
+                    if callable(backfill):
+                        backfill()
+
                 for client in part.values():
                     client.router = router.name
                     client.router_kind = getattr(router, "kind", "huawei")
